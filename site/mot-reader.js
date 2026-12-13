@@ -1,0 +1,250 @@
+// Geometry is measured from the photographed MOT, never from employee names or a saved rota.
+import {slots,cleanName,clock} from './engine.js';
+export const READER_VERSION=7;
+const median=a=>{if(!a.length)return 0;const b=[...a].sort((x,y)=>x-y);return b[Math.floor(b.length/2)];};
+function integral(values,w,h){const out=new Uint32Array((w+1)*(h+1));for(let y=0;y<h;y++){let sum=0;for(let x=0;x<w;x++){sum+=values[y*w+x];out[(y+1)*(w+1)+x+1]=out[y*(w+1)+x+1]+sum;}}return out;}
+function area(sum,w,h,x,y,rx,ry){const l=Math.max(0,x-rx),r=Math.min(w,x+rx+1),t=Math.max(0,y-ry),b=Math.min(h,y+ry+1),s=w+1;return {sum:sum[b*s+r]-sum[t*s+r]-sum[b*s+l]+sum[t*s+l],n:(r-l)*(b-t)};}
+function close(mask,w,h,rx=5,ry=1){let sums=integral(mask,w,h),dilated=new Uint8Array(mask.length);for(let y=0;y<h;y++)for(let x=0;x<w;x++)dilated[y*w+x]=area(sums,w,h,x,y,rx,ry).sum>0?1:0;sums=integral(dilated,w,h);const out=new Uint8Array(mask.length);for(let y=0;y<h;y++)for(let x=0;x<w;x++){const a=area(sums,w,h,x,y,rx,ry);out[y*w+x]=a.sum===a.n?1:0;}return out;}
+function components(mask,w,h){const labels=new Int32Array(mask.length),queue=new Int32Array(mask.length),items=[];let id=0;for(let i=0;i<mask.length;i++){if(!mask[i]||labels[i])continue;id++;let head=0,tail=1;queue[0]=i;labels[i]=id;let left=w,right=0,top=h,bottom=0,count=0;while(head<tail){const p=queue[head++],x=p%w,y=(p-x)/w;left=Math.min(left,x);right=Math.max(right,x);top=Math.min(top,y);bottom=Math.max(bottom,y);count++;for(const n of [x>0?p-1:-1,x+1<w?p+1:-1,y>0?p-w:-1,y+1<h?p+w:-1])if(n>=0&&mask[n]&&!labels[n]){labels[n]=id;queue[tail++]=n;}}items.push({id,left,right,top,bottom,count});}return {labels,items};}
+function palette(r,g,b){return (g>r+3&&g>b+2)||(g-b>22&&r-b>25)||(r-g>18&&Math.abs(g-b)<18);}
+function pixel(img,x,y,hw=3,hh=2){const values=[[],[],[]];x=Math.round(x);y=Math.round(y);for(let yy=y-hh;yy<=y+hh;yy++)for(let xx=x-hw;xx<=x+hw;xx++){if(xx<0||xx>=img.width||yy<0||yy>=img.height)continue;const p=(yy*img.width+xx)*4;for(let k=0;k<3;k++)values[k].push(img.data[p+k]);}return values.map(median);}
+function background(img,x,y){const a=pixel(img,x,y-12),b=pixel(img,x,y+12);return a.map((v,k)=>Math.max(v,b[k]));}
+function mean(a){return (a[0]+a[1]+a[2])/3;}
+function isInk(p,bg){return mean(p)<mean(bg)*.85||(Math.max(...p)-Math.min(...p)>22&&mean(p)<mean(bg)*.97);}
+export function detectLayout(img){
+  const {width:w,height:h,data}=img,mask=new Uint8Array(w*h),gray=new Uint8Array(w*h);
+  for(let y=0;y<h;y++)for(let x=0;x<w;x++){const i=y*w+x,p=i*4,r=data[p],g=data[p+1],b=data[p+2];gray[i]=(r+g+b)/3;if(x>w*.18&&x<w*.97&&y>h*.05&&palette(r,g,b)&&gray[i]<245)mask[i]=1;}
+  img.gray=gray;
+  const connected=components(close(mask,w,h),w,h),headers=[];
+  for(const c of connected.items){if(c.right-c.left<w*.5||c.bottom-c.top>h*.065)continue;let yellow=0,pink=0;const path=new Float64Array(w);path.fill(NaN);for(let x=c.left;x<=c.right;x++){const ys=[];for(let y=c.top;y<=c.bottom;y++)if(connected.labels[y*w+x]===c.id){ys.push(y);const p=(y*w+x)*4,r=data[p],g=data[p+1],b=data[p+2];if(g-b>22&&r-b>25)yellow++;if(r-g>18&&Math.abs(g-b)<18)pink++;}if(ys.length)path[x]=median(ys);}if(Math.min(yellow,pink)<40)continue;
+    let left=c.left,right=c.right;
+    for(const direction of [-1,1]){let x=direction<0?left:right,gap=0;const recent=[];for(let j=5;j>=0;j--){const k=x-direction*j;if(k>=0&&k<w&&Number.isFinite(path[k]))recent.push(path[k]);}while(x>w*.18&&x<w*.97){x+=direction;const differences=recent.slice(1).map((v,i)=>v-recent[i]),slope=Math.max(-1,Math.min(1,median(differences))),expected=recent.at(-1)+slope;let best=-1,distance=Infinity;for(let y=Math.max(0,Math.round(expected)-18);y<=Math.min(h-1,Math.round(expected)+18);y++)if((mask[y*w+x]||(direction>0&&c.right-c.left<w*.70&&data[(y*w+x)*4+1]>data[(y*w+x)*4]+6&&data[(y*w+x)*4+1]>data[(y*w+x)*4+2]-12&&gray[y*w+x]<190))&&Math.abs(y-expected)<distance){best=y;distance=Math.abs(y-expected);}if(best>=0){path[x]=best;recent.push(best);if(recent.length>8)recent.shift();gap=0;if(direction<0)left=x;else right=x;}else if(++gap>15)break;}}
+    let previous=left;for(let x=left+1;x<=right;x++)if(Number.isFinite(path[x])){for(let k=previous+1;k<x;k++)path[k]=path[previous]+(path[x]-path[previous])*(k-previous)/(x-previous);previous=x;}
+    for(let x=0;x<left;x++)path[x]=path[left];for(let x=right+1;x<w;x++)path[x]=path[right];const smooth=Float64Array.from(path,(v,x)=>median(Array.from(path.slice(Math.max(0,x-3),Math.min(w,x+4)))));
+    headers.push({left,right,path:smooth});
+  }
+  headers.sort((a,b)=>a.path[Math.floor(w/2)]-b.path[Math.floor(w/2)]);
+  const distinct=headers.filter((p,i)=>!i||p.path[Math.floor(w/2)]-headers[i-1].path[Math.floor(w/2)]>h*.03);
+  if(!distinct.length)throw new Error('No se ha localizado la escala horaria del MOT. La foto debe mostrar la hoja completa y sus horas.');
+  const sums=integral(gray,w,h),circleMask=new Uint8Array(w*h),limit=w*.25;
+  for(let y=Math.round(h*.08);y<h*.95;y++)for(let x=Math.round(w*.14);x<limit;x++){const a=area(sums,w,h,x,y,12,12);if(gray[y*w+x]<a.sum/a.n-22)circleMask[y*w+x]=1;}
+  let circles=components(close(circleMask,w,h,1,1),w,h).items.filter(c=>{const cw=c.right-c.left+1,ch=c.bottom-c.top+1;return cw>w*.008&&cw<w*.027&&ch>h*.008&&ch<h*.02&&cw/ch>.6&&cw/ch<1.6;}).map(c=>({x:(c.left+c.right)/2,y:(c.top+c.bottom)/2,width:c.right-c.left+1,height:c.bottom-c.top+1}));
+  let bestAxis={score:0,a:0,b:0};
+  for(let i=0;i<circles.length;i++)for(let j=i+1;j<circles.length;j++){const p=circles[i],q=circles[j];if(Math.abs(q.y-p.y)<h*.15)continue;const a=(q.x-p.x)/(q.y-p.y),b=p.x-a*p.y;if(Math.abs(a)>.06)continue;const supports=circles.filter(c=>Math.abs(c.x-(a*c.y+b))<w*.007),score=supports.length+(Math.max(...supports.map(c=>c.y))-Math.min(...supports.map(c=>c.y)))/h;if(score>bestAxis.score)bestAxis={a,b,score};}
+  if(bestAxis.score>=3)circles=circles.filter(c=>Math.abs(c.x-(bestAxis.a*c.y+bestAxis.b))<w*.007);
+  const sections=[],warnings=[];
+  for(let j=0;j<distinct.length;j++){
+    const header=distinct[j],middle=Math.floor(w/2),maxOffset=Math.floor((distinct[j+1]?.path[middle]??h*.96)-header.path[middle]-20),step=(header.right-header.left)/38,active=[];
+    for(let offset=14;offset<maxOffset;offset++){let count=0;for(let t=2;t<35;t+=2){const x=header.left+(t+.5)*step,y=header.path[Math.round(x)]+offset;if(isInk(pixel(img,x,y),background(img,x,y)))count++;}active.push(count>=3);}
+    const rows=[];let begin=-1;for(let i=0;i<=active.length;i++){if(active[i]&&begin<0)begin=i;if(!active[i]&&begin>=0){if(i-begin>=5)rows.push({offset:14+(begin+i-1)/2});begin=-1;}}
+    const upper=header.path[header.left]+8,lower=distinct[j+1]?distinct[j+1].path[distinct[j+1].left]-8:h*.95,candidates=circles.filter(c=>c.y>upper&&c.y<lower).sort((a,b)=>a.y-b.y);
+    if(rows.length===candidates.length)rows.forEach((r,i)=>r.circle=candidates[i]);
+    else {const used=new Set();for(const r of rows){const expected=header.path[header.left]+r.offset,best=candidates.filter(c=>!used.has(c)).sort((a,b)=>Math.abs(a.y-expected)-Math.abs(b.y-expected))[0];if(best&&Math.abs(best.y-expected)<h*.022){r.circle=best;used.add(best);}}}
+    for(const row of rows)if(!row.circle)warnings.push('Hay una fila de horario cuyo nombre no se ha podido situar.');
+    sections.push({...header,step,rows:rows.filter(r=>r.circle),detectedRows:rows.length});
+  }
+  return {width:w,height:h,sections,warnings};
+}
+export function tsvWords(tsv,transform={scale:1,x:0,y:0}){return (tsv||'').split('\n').slice(1).flatMap(line=>{const a=line.split('\t');if(a.length<12||a[0]!=='5'||!a.slice(11).join('\t').trim())return [];const x=Number(a[6])/transform.scale+transform.x,y=Number(a[7])/transform.scale+transform.y;return [{text:a.slice(11).join('\t'),confidence:Number(a[10]),group:a.slice(1,5).join('-'),bbox:{x0:x,y0:y,x1:x+Number(a[8])/transform.scale,y1:y+Number(a[9])/transform.scale}}];});}
+function textLines(words){const groups=new Map();for(const word of words){const g=groups.get(word.group)||{words:[],text:'',bbox:{...word.bbox},confidence:0};g.words.push(word);g.text+=(g.text?' ':'')+word.text;g.bbox.x0=Math.min(g.bbox.x0,word.bbox.x0);g.bbox.x1=Math.max(g.bbox.x1,word.bbox.x1);g.bbox.y0=Math.min(g.bbox.y0,word.bbox.y0);g.bbox.y1=Math.max(g.bbox.y1,word.bbox.y1);g.confidence+=word.confidence;groups.set(word.group,g);}return [...groups.values()].map(g=>({...g,confidence:g.confidence/g.words.length}));}
+export function employeeName(text){return cleanName(text.replace(/^[^\p{L}]+/u,'').replace(/\s*[|{}\[\](].*$/u,'').replace(/\s+[AB8§6©®](?:\s.*)?$/u,'')).replace(/\s+[IlJ]?[AB]\s*$/u,'').replace(/\s+[A-Z]\s*$/u,'').replace(/\s+/g,' ').trim();}
+export function plausibleName(text){const name=employeeName(text),words=name.split(/\s+/).map(w=>w.replace(/[^\p{L}'-]/gu,''));if(name.length<5||words.filter(w=>w.length>=3).length<2)return false;if(/horas|montaje|tareas|material|aux|cajas|pescado|fruta|verdura|horno|carne|charcu|repart|prepar|pedido|sobres|jamon|embuti|tort|limp|perfumer|ntc|nsd|caudal|ancla|invierno|vacaci|reposic/i.test(name))return false;
+// OCR can invent letter soup that still looks like two words. Reject words
+// without a vowel, with impossible consonant runs or tripled letters; the
+// row is kept for review instead of presenting an invented person.
+return words.every(w=>w.length<3||/[aeiouáéíóúü]/i.test(w))&&!/(.)\1\1/i.test(name)&&!/[bcdfghjklmnñpqrstvwxyz]{5,}/i.test(name.normalize('NFD').replace(/\p{M}/gu,''));}
+export function resolveReadName(reading,index,alignmentReliable=true){
+  const suggestion=plausibleName(reading?.name||'')?employeeName(reading.name):'';
+  const uncertain=!suggestion||reading.uncertain||!alignmentReliable;
+  return {name:uncertain?`Nombre pendiente ${index+1}`:suggestion,ocrName:suggestion,nameUncertain:uncertain};
+}
+export function sectionKindFromLabel(text,confidence=0){
+  const label=String(text||'').normalize('NFD').replace(/\p{M}/gu,'').toLocaleLowerCase('es');
+  const kinds=[['charcuteria',/charcuteria|charcu/],['pescaderia',/pescaderia|pescado/],['horno',/\bhorno\b/],['fruta',/fruta|verdura/],['carne',/\bcarne\b|carniceria/],['listo',/listo para comer/],['cajas',/\bcajas?\b/],['organizador',/organizador/],['gerente',/gerente/]];
+  const found=kinds.filter(([,re])=>re.test(label)).map(([k])=>k);
+  // Only an unambiguous, confidently read label may exclude a row. Anything
+  // else is reported for review and nobody is removed on a guess.
+  return {kind:found.length===1?found[0]:'',reliable:found.length===1&&confidence>=55,found};
+}
+export const UNTOUCHABLE_SECTIONS=['horno','pescaderia','charcuteria'];
+export function assessPhotoQuality(img){
+  const {width:w,height:h,data}=img;if(!w||!h||!data?.length)return {warnings:['No se ha podido comprobar la calidad de la imagen.'],metrics:{}};
+  const step=Math.max(1,Math.floor(Math.max(w,h)/700));let n=0,sum=0,sumSq=0,glare=0,dark=0,gradient=0,gradientN=0,previous=null,chromaSum=0;
+  for(let y=0;y<h;y+=step){previous=null;for(let x=0;x<w;x+=step){const i=(y*w+x)*4,r=data[i],g=data[i+1],b=data[i+2],lum=(r+g+b)/3;n++;sum+=lum;sumSq+=lum*lum;if(lum>248&&Math.max(r,g,b)-Math.min(r,g,b)<18)glare++;if(lum<45)dark++;chromaSum+=Math.max(r,g,b)-Math.min(r,g,b);if(previous!==null){gradient+=Math.abs(lum-previous);gradientN++;}previous=lum;}}
+  const mean=sum/n,contrast=Math.sqrt(Math.max(0,sumSq/n-mean*mean)),sharpness=gradient/Math.max(1,gradientN);
+  const metrics={mean:Math.round(mean),contrast:Math.round(contrast),glarePercent:+(100*glare/n).toFixed(1),darkPercent:+(100*dark/n).toFixed(1),sharpness:+sharpness.toFixed(2),meanChroma:+(chromaSum/n).toFixed(1)};
+  const warnings=[];
+  if(mean<75)warnings.push('La foto parece oscura. Repítela con más luz si los nombres no se leen bien.');
+  if(metrics.glarePercent>12)warnings.push('Hay brillos que pueden borrar casillas. Repite la foto sin reflejos si alguna zona se ve blanca.');
+  if(metrics.darkPercent>22)warnings.push('Hay sombras fuertes sobre la hoja. Repite la foto con luz uniforme si alguna zona se ve oscura.');
+  if(contrast<18)warnings.push('La imagen tiene muy poco contraste (puede ser un escaneo lavado). Comprueba que el gris de caja se distingue de los demás colores.');
+  if(metrics.meanChroma<4)warnings.push('La imagen parece en blanco y negro. Escanea o fotografía en color: el gris de caja se distingue por el color de las demás secciones.');
+  if(sharpness<.9)warnings.push('La foto parece borrosa. Repítela enfocando la hoja completa si los nombres no se leen bien.');
+  return {warnings,metrics};
+}
+function nameKey(name){return name.normalize('NFD').replace(/\p{M}/gu,'').toLocaleLowerCase('es').replace(/[^a-z]/g,'');}
+function nameDistance(a,b){let row=Array.from({length:b.length+1},(_,i)=>i);for(let i=0;i<a.length;i++){const next=[i+1];for(let j=0;j<b.length;j++)next.push(Math.min(next[j]+1,row[j+1]+1,row[j]+(a[i]===b[j]?0:1)));row=next;}return row[b.length]/Math.max(a.length,b.length,1);}
+export function chooseNameReadings(readings){
+  const choices=readings.filter(r=>plausibleName(r.name)).map(r=>({...r,key:nameKey(r.name)}));
+  if(!choices.length)return {name:'',confidence:0,uncertain:true};
+  for(const c of choices)c.score=c.confidence+choices.reduce((n,r)=>n+(r===c?0:Math.max(0,1-nameDistance(c.key,r.key)*5)*30),0);
+  const best=choices.sort((a,b)=>b.score-a.score)[0],agreement=choices.filter(c=>c.key===best.key).length;
+  return {name:best.name,confidence:Math.round(best.confidence),uncertain:best.confidence<65||agreement<2||choices.some(c=>c.confidence>=65&&c.key!==best.key)};
+}
+export function refineNameReadings(original,additional){
+  const first=chooseNameReadings(original);
+  if(!additional.length)return first;
+  const refined=chooseNameReadings([...original,...additional]);
+  // Near-spellings are not independent confirmations; require exact agreement
+  // from at least two extra views before changing the displayed person.
+  const key=nameKey(refined.name);
+  return key&&key!==nameKey(first.name)&&additional.filter(r=>nameKey(r.name)===key&&r.confidence>=50).length<2?first:refined;
+}
+function nameAlignment(layout,lines){const circles=layout.sections.flatMap(s=>s.rows.map(r=>r.circle));const hints=lines.filter(l=>plausibleName(l.text)).map(l=>({y:(l.bbox.y0+l.bbox.y1)/2}));let best={score:-1,a:1,b:0};for(let a=.94;a<=1.041;a+=.0025)for(let b=-30;b<=30;b++){let score=0;for(const circle of circles){const distance=Math.min(...hints.map(l=>Math.abs(a*circle.y+b-l.y)),100);score+=Math.max(0,1-(distance/9)**2);}if(score>best.score)best={score,a,b};}const reliable=best.score>=Math.min(5,circles.length*.5);return {...best,...(!reliable?{a:1,b:0}:{}),reliable};}
+export function classifyMotCell(p,bg){
+  const ratio=mean(p)/Math.max(30,mean(bg)),relative=p.map((v,k)=>v/Math.max(30,bg[k])),chroma=(Math.max(...relative)-Math.min(...relative))*255;
+  if(ratio>.94)return 'fuera';
+  // Printed cashier grey is dark and neutral in itself. A tinted background
+  // sample (a red pen ring around the cell, a green cast from the photo)
+  // must not veto it: the task colours are chromatic in absolute terms too.
+  if(ratio<.62&&Math.max(...p)-Math.min(...p)<=14)return 'caja';
+  // The task colours must be rejected before checking how dark a cell is.
+  if(chroma>28||p[1]>p[0]+8&&p[1]>p[2]+5||Math.max(...p)-Math.min(...p)>35)return 'otra';
+  // Grey this light is not the printed cashier block (about .45 of paper);
+  // it is a shadow, gutter or cell edge, so ask instead of inventing a cashier.
+  if(ratio<.62&&chroma<24)return 'caja';
+  if(ratio<.87&&chroma<22)return 'duda';
+  return ratio<.92&&chroma>16?'otra':'fuera';
+}
+export function timeX(section,time){const anchors=section.anchors;if(!anchors?.length)return section.left+(time-300)/30*section.step;const j=anchors.findIndex(a=>a.time>=time);if(j===0)return anchors[0].x+(time-anchors[0].time)/30*section.step;if(j<0){const last=anchors.at(-1);return last.x+(time-last.time)/30*section.step;}const a=anchors[j-1],b=anchors[j];return a.x+(b.x-a.x)*(time-a.time)/(b.time-a.time);}
+function rowPoint(img,section,row,time){
+  row.points??=new Map();if(row.points.has(time))return row.points.get(time);
+  const x=timeX(section,time),predicted=section.path[Math.round(x)]+row.offset,flags=[];
+  for(let dy=-11;dy<=11;dy++){const y=predicted+dy,p=pixel(img,x,y,Math.max(2,Math.round(section.step*.17)),0),bg=background(img,x,y);flags.push(isInk(p,bg));}
+  const runs=[];let begin=-1;for(let i=0;i<=flags.length;i++){if(flags[i]&&begin<0)begin=i;if(!flags[i]&&begin>=0){if(i-begin>=6)runs.push({center:predicted-11+(begin+i-1)/2,length:i-begin});begin=-1;}}
+  runs.sort((a,b)=>Math.abs(a.center-predicted)-Math.abs(b.center-predicted));const point={x,y:runs[0]?.center??predicted};row.points.set(time,point);return point;
+}
+export function sampleMotRow(img,section,row,amWords=[]){
+  const states=[],evidence=[];
+  for(const time of slots){const cell=(time-300)/30,{x,y}=rowPoint(img,section,row,time+15),p=pixel(img,x,y,Math.max(2,Math.round(section.step*.19)),2),bg=background(img,x,y),state=classifyMotCell(p,bg);let confirmed=state;if(state==='caja'){let dark=0,total=0;const hw=Math.max(3,Math.round(section.step*.38));for(let dy=-5;dy<=5;dy++)for(let dx=-hw;dx<=hw;dx++){const at=(Math.round(y+dy)*img.width+Math.round(x+dx))*4;if(at<0||at+2>=img.data.length)continue;total++;if((img.data[at]+img.data[at+1]+img.data[at+2])/3<mean(bg)*.80)dark++;}if(dark/Math.max(1,total)<.60)confirmed='duda';}states.push(confirmed);evidence.push({time,x,y,p,bg});}
+  for(const word of amWords){const x=(word.bbox.x0+word.bbox.x1)/2,y=(word.bbox.y0+word.bbox.y1)/2;if(x<section.left||x>section.right)continue;const expected=section.path[Math.round(x)]+row.offset;if(Math.abs(y-expected)>8)continue;const cell=Math.floor((x-section.left)/section.step),i=cell-(540-300)/30;if(i>=0&&i<states.length){states[i]='descanso';}}
+  return {states,evidence};
+}
+export function namePatch(img,circle,alignment,dy=0,binary=false,leftHint=null,contrast=2.2,height=24){
+  const left=Math.round(leftHint??img.width*.055),right=Math.round(circle.x-img.width*.01),width=right-left,cx=(left+right)/2,cy=alignment.a*circle.y+alignment.b+dy,gray=img.gray||new Float64Array(img.width*img.height);
+  if(!img.gray){for(let p=0;p<gray.length;p++)gray[p]=(img.data[p*4]+img.data[p*4+1]+img.data[p*4+2])/3;img.gray=gray;}
+  // Flatten the photographed baseline before asking OCR to read a single employee line.
+  let bestSlope=0,bestScore=-1;
+  for(let slope=-.32;slope<=.321;slope+=.02){const histogram=new Uint16Array(height);for(let x=left;x<right;x++){const paper=median([gray[Math.round(cy-23)*img.width+x],gray[Math.round(cy+23)*img.width+x],gray[Math.round(cy-18)*img.width+x],gray[Math.round(cy+18)*img.width+x]]);for(let y=0;y<height;y++){const sy=Math.round(cy+slope*(x-cx)+y-height/2);if(sy>=0&&sy<img.height&&gray[sy*img.width+x]<paper-22)histogram[y]++;}}const score=histogram.reduce((n,v)=>n+v*v,0);if(score>bestScore){bestScore=score;bestSlope=slope;}}
+  const scale=5,border=12,outWidth=width*scale+border*2,outHeight=height*scale+border*2,data=new Uint8ClampedArray(outWidth*outHeight*4);data.fill(255);
+  // Interpolate the original pixels instead of enlarging jagged square blocks.
+  const at=(x,y)=>gray[Math.max(0,Math.min(img.height-1,y))*img.width+Math.max(0,Math.min(img.width-1,x))];
+  for(let xx=0;xx<width*scale;xx++){const sx=left+xx/scale,ix=Math.floor(sx),fx=sx-ix,paper=median([at(ix,Math.round(cy-23)),at(ix,Math.round(cy+23)),at(ix,Math.round(cy-18)),at(ix,Math.round(cy+18))]);for(let yy=0;yy<height*scale;yy++){const sy=cy+bestSlope*(sx-cx)+yy/scale-height/2,iy=Math.floor(sy),fy=sy-iy,v=(at(ix,iy)*(1-fx)+at(ix+1,iy)*fx)*(1-fy)+(at(ix,iy+1)*(1-fx)+at(ix+1,iy+1)*fx)*fy,q=binary?(v<paper-20?0:255):Math.max(0,Math.min(255,255-(paper-v)*contrast)),p=((yy+border)*outWidth+xx+border)*4;data[p]=data[p+1]=data[p+2]=q;}}
+
+  return {width:outWidth,height:outHeight,data,slope:bestSlope};
+}
+function canvasWithData(factory,image){const canvas=factory(image.width,image.height),ctx=canvas.getContext('2d'),pixels=ctx.createImageData(image.width,image.height);pixels.data.set(image.data);ctx.putImageData(pixels,0,0);return canvas;}
+function normalizeCanvas(canvas){const ctx=canvas.getContext('2d'),image=ctx.getImageData(0,0,canvas.width,canvas.height),hist=new Uint32Array(256);for(let i=0;i<image.data.length;i+=4)hist[Math.round((image.data[i]+image.data[i+1]+image.data[i+2])/3)]++;const total=canvas.width*canvas.height;let sum=0,low=0,high=255;for(let i=0;i<256;i++){sum+=hist[i];if(sum>total*.015){low=i;break;}}sum=0;for(let i=255;i>=0;i--){sum+=hist[i];if(sum>total*.015){high=i;break;}}for(let i=0;i<image.data.length;i+=4){const v=(image.data[i]+image.data[i+1]+image.data[i+2])/3,q=Math.max(0,Math.min(255,(v-low)*255/(high-low||1)));image.data[i]=image.data[i+1]=image.data[i+2]=q;}ctx.putImageData(image,0,0);}
+function stripPatch(img,section,row,x,width,height=18,scale=5){const outWidth=Math.round(width*scale),outHeight=height*scale,data=new Uint8ClampedArray(outWidth*outHeight*4);for(let yy=0;yy<outHeight;yy++)for(let xx=0;xx<outWidth;xx++){const sx=Math.max(0,Math.min(img.width-1,Math.round(x+xx/scale))),sy=Math.max(0,Math.min(img.height-1,Math.round(section.path[sx]+row.offset+yy/scale-height/2))),source=(sy*img.width+sx)*4,p=(yy*outWidth+xx)*4;for(let k=0;k<3;k++)data[p+k]=img.data[source+k];data[p+3]=255;}return {width:outWidth,height:outHeight,data};}
+export async function readMotPhoto(photo,worker,{canvasFactory,onProgress=()=>{}}={}){
+  const factory=canvasFactory||((w,h)=>{const c=document.createElement('canvas');c.width=w;c.height=h;return c;}),canvas=photo.canvas,ctx=canvas.getContext('2d',{willReadFrequently:true}),img=ctx.getImageData(0,0,canvas.width,canvas.height),layout=detectLayout(img),allRows=layout.sections.flatMap((section,sectionIndex)=>section.rows.map((row,rowIndex)=>({section,row,sectionIndex,rowIndex}))),warnings=[...layout.warnings];
+  if(!allRows.length)throw new Error('Se ve la escala, pero no se han podido situar las filas. Prueba una foto completa y más recta.');
+  photo.layout=layout;photo.raw=img;onProgress('Localizadas las filas y las escalas del MOT',.12);
+  for(const section of layout.sections){section.anchors=detectHourAnchors(img,section);if(!section.anchors.length)warnings.push('Una escala de horas necesita comprobación.');}
+  const x=Math.round(img.width*.055),y=Math.round(img.height*.08),right=Math.min(img.width*.23,median(allRows.map(r=>r.row.circle.x))+img.width*.025),cw=Math.round(right-x),ch=Math.round(img.height*.86),scale=4,hintCanvas=factory(cw*scale,ch*scale);hintCanvas.getContext('2d').drawImage(canvas,x,y,cw,ch,0,0,hintCanvas.width,hintCanvas.height);normalizeCanvas(hintCanvas);
+  await worker.setParameters({tessedit_pageseg_mode:'6',preserve_interword_spaces:'1'});const hints=await worker.recognize(hintCanvas,{}, {text:true,tsv:true}),hintWords=tsvWords(hints.data.tsv,{x,y,scale}),hintLines=textLines(hintWords),alignment=nameAlignment(layout,hintLines);
+  photo.nameAlignment=alignment;
+  if(!alignment.reliable)warnings.push('La posición de algunos nombres necesita comprobación. Todos los nombres de esta cara quedan pendientes de confirmar.');
+  const quality=assessPhotoQuality(img);for(const warning of quality.warnings)warnings.push(warning);
+  // Read each section label from the printed heading. Only a clear label may
+  // exclude an untouchable section; an unreadable one is a review warning.
+  for(const section of layout.sections){
+    const readings=[];
+    for(const [top,height] of [[section.path[section.left]-70,62],[section.path[section.left]-35,70]]){
+      const crop=factory(Math.max(30,Math.round(section.left*3)),height*3),cctx=crop.getContext('2d');
+      cctx.fillStyle='white';cctx.fillRect(0,0,crop.width,crop.height);
+      cctx.drawImage(canvas,0,Math.max(0,Math.round(top)),section.left,height,0,0,crop.width,crop.height);
+      const read=await worker.recognize(crop,{}, {text:true,tsv:true}),words=tsvWords(read.data.tsv);
+      const plain=String(read.data.text||'').normalize('NFD').replace(/\p{M}/gu,'').toLocaleLowerCase('es');
+      const keywordConfidence=Math.max(0,...words.filter(w=>/cajas?|horno|pescado|pescaderia|charcu|fruta|verdura|carne|organizador|gerente|listo/i.test(w.text.normalize('NFD').replace(/\p{M}/gu,''))).map(w=>w.confidence));
+      readings.push(sectionKindFromLabel(plain,keywordConfidence));
+    }
+    const reliable=[...new Set(readings.filter(r=>r.reliable).map(r=>r.kind))];
+    section.labelKind=reliable.length===1?reliable[0]:'';
+    section.labelReliable=reliable.length===1;
+  }
+  onProgress('Leyendo cada nombre con la fila enderezada',.3);
+  const rowHints=allRows.map(({row})=>hintLines.filter(l=>plausibleName(l.text)&&Math.abs((l.bbox.y0+l.bbox.y1)/2-(alignment.a*row.circle.y+alignment.b))<12).sort((a,b)=>b.confidence-a.confidence)[0]);
+  const patches=allRows.map((r,i)=>namePatch(img,r.row.circle,alignment,0,false,rowHints[i]?Math.max(img.width*.025,rowHints[i].bbox.x0-12):null)),rowHeight=Math.max(...patches.map(p=>p.height))+30,batchWidth=Math.max(...patches.map(p=>p.width))+24,batch=factory(batchWidth,rowHeight*patches.length),batchCtx=batch.getContext('2d');batchCtx.fillStyle='white';batchCtx.fillRect(0,0,batch.width,batch.height);patches.forEach((p,i)=>batchCtx.drawImage(canvasWithData(factory,p),12,i*rowHeight));
+  const namesRead=await worker.recognize(batch,{}, {text:true,tsv:true}),nameWords=tsvWords(namesRead.data.tsv);const nameLines=textLines(nameWords);
+  const people=[],diagnostics=[];const amPatches=[],amRows=[];
+  for(const [index,{section,row,sectionIndex,rowIndex}]of allRows.entries()){
+    const lines=nameLines.filter(l=>{const cy=(l.bbox.y0+l.bbox.y1)/2;return cy>=index*rowHeight&&cy<(index+1)*rowHeight;});let text=lines.map(l=>l.text).join(' '),name=employeeName(text),confidence=lines.length?Math.round(lines.reduce((n,l)=>n+l.confidence,0)/lines.length):0;
+
+    const sampled=sampleMotRow(img,section,row),candidates=[{name,confidence}],additional=[];let nameUncertain=true;
+    if(rowHints[index])candidates.push({name:employeeName(rowHints[index].text),confidence:rowHints[index].confidence});
+    if(sampled.states.includes('caja')){
+      await worker.setParameters({tessedit_pageseg_mode:'7'});
+      for(const binary of [false,true]){const patch=binary?namePatch(img,row.circle,alignment,0,true,rowHints[index]?Math.max(img.width*.025,rowHints[index].bbox.x0-12):null):patches[index];const alternative=await worker.recognize(canvasWithData(factory,patch),{}, {text:true,tsv:true}),words=tsvWords(alternative.data.tsv);candidates.push({name:employeeName(alternative.data.text),confidence:words.reduce((n,w)=>n+w.confidence,0)/Math.max(1,words.length)});}
+      // Read ambiguous rows again using gentler contrast and a tighter crop.
+      // Keep crop coordinates tied to this row, never to another employee's OCR.
+      if(chooseNameReadings(candidates).uncertain){
+        const hint=rowHints[index],left=hint?Math.max(img.width*.02,hint.bbox.x0-17):img.width*.04;
+        for(const [dy,contrast,height] of [[0,1.35,21],[-2,1.7,21],[2,1.5,23]]){
+          const patch=namePatch(img,row.circle,alignment,dy,false,left,contrast,height);
+          const alt=await worker.recognize(canvasWithData(factory,patch),{}, {text:true,tsv:true}),words=tsvWords(alt.data.tsv);
+          additional.push({name:employeeName(alt.data.text),confidence:words.reduce((n,w)=>n+w.confidence,0)/Math.max(1,words.length)});
+        }
+      }
+      onProgress(`Comprobando nombres (${index+1}/${allRows.length})`,.3+.32*(index+1)/allRows.length);
+      const chosen=refineNameReadings(candidates,additional);name=chosen.name;confidence=chosen.confidence;nameUncertain=chosen.uncertain;
+    }
+    const resolved=resolveReadName({name,uncertain:confidence<65||nameUncertain},index,alignment.reliable);
+    const id=crypto.randomUUID(),person={id,name:resolved.name,ocrName:resolved.ocrName,source:photo.id,sourceY:row.circle.y,sourceRow:{sectionIndex,rowIndex},states:sampled.states,confidence,reviewed:false,box:'',priority:0,nameUncertain:resolved.nameUncertain,isolatedCash:sampled.states.filter(state=>state==='caja').length===1,sectionKind:section.labelKind||'',sectionReliable:Boolean(section.labelReliable),readerVersion:READER_VERSION};
+    // A single white cell inside coloured/grey work with text is a candidate AM, not an assumed break.
+    for(let cell=1;cell<37;cell++){const {x:xx,y:yy}=rowPoint(img,section,row,300+(cell+.5)*30),p=pixel(img,xx,yy,Math.round(section.step*.5),6),bg=background(img,xx,yy);if(mean(p)<mean(bg)*.70||Math.max(...p)-Math.min(...p)>30)continue;let dark=0,total=0;for(let dy=-4;dy<=4;dy++)for(let dx=-5;dx<=5;dx++){const at=(Math.round(yy+dy)*img.width+Math.round(xx+dx))*4;if(at<0||at+2>=img.data.length)continue;total++;if((img.data[at]+img.data[at+1]+img.data[at+2])/3<mean(bg)-25)dark++;}const left=pixel(img,timeX(section,300+(cell-.5)*30),section.path[Math.round(timeX(section,300+(cell-.5)*30))]+row.offset),right=pixel(img,timeX(section,300+(cell+1.5)*30),section.path[Math.round(timeX(section,300+(cell+1.5)*30))]+row.offset);if(dark<4||dark>total*.8||!isInk(left,bg)||!isInk(right,bg))continue;amPatches.push(stripPatch(img,section,{...row,offset:yy-section.path[Math.round(xx)]},xx-section.step*.46,section.step*.92));amRows.push({person,cell});}
+    people.push(person);diagnostics.push({id,section:sectionIndex,row:rowIndex,cashSlots:person.states.filter(s=>s==='caja').length,uncertainSlots:person.states.filter(s=>s==='duda').length});
+  }
+  await worker.setParameters({tessedit_pageseg_mode:'6'});
+  onProgress('Comprobando las marcas AM de los descansos',.65);
+  if(amPatches.length){const rowHeight=120,amBatch=factory(180,rowHeight*amPatches.length),c=amBatch.getContext('2d');c.fillStyle='white';c.fillRect(0,0,amBatch.width,amBatch.height);amPatches.forEach((p,i)=>{const levels=[];for(let k=0;k<p.data.length;k+=4)levels.push((p.data[k]+p.data[k+1]+p.data[k+2])/3);const paper=median(levels);for(let k=0;k<p.data.length;k+=4){const value=(p.data[k]+p.data[k+1]+p.data[k+2])/3<paper-18?0:255;p.data[k]=p.data[k+1]=p.data[k+2]=value;}const columns=[];let ink=0;const top=Math.round(p.height*.2),bottom=Math.round(p.height*.8);for(let xx=4;xx<p.width-4;xx++){let count=0;for(let yy=top;yy<bottom;yy++)if(p.data[(yy*p.width+xx)*4]===0)count++;if(count>=2&&count<(bottom-top)*.85){columns.push(xx);ink+=count;}}const span=columns.length?columns.at(-1)-columns[0]+1:0;if(span>p.width*.48&&span<p.width*.95&&ink/(p.width*(bottom-top))>.05){const {person,cell}=amRows[i],slot=cell-8;if(slot>=0&&slot<slots.length)person.states[slot]='descanso';amRows[i].shapeConfirmed=true;}c.drawImage(canvasWithData(factory,p),25,i*rowHeight+10);});const recognized=await worker.recognize(amBatch,{}, {text:true,tsv:true});for(const word of tsvWords(recognized.data.tsv)){const index=Math.floor((word.bbox.y0+word.bbox.y1)/2/rowHeight);if(!amRows[index])continue;const text=word.text.replace(/[^a-z]/gi,'').toUpperCase();if(!['AM','AN'].includes(text))continue;const {person,cell}=amRows[index],i=cell-(540-300)/30;if(i>=0&&i<slots.length)person.states[i]='descanso';}}
+  // Rows from other sections are retained only if the measured cells actually contain cash or unresolved grey.
+  // A reliably read untouchable section (Horno/Pescadería/Charcutería) never
+  // goes to a till, so its rows are excluded even if a cell looks grey.
+  const candidates=people.filter(p=>p.states.includes('caja')||p.states.some((s,i)=>s==='duda'&&p.states[i+1]==='duda'));
+  const excluded=candidates.filter(p=>p.sectionReliable&&UNTOUCHABLE_SECTIONS.includes(p.sectionKind));
+  const relevant=candidates.filter(p=>!excluded.includes(p));
+  if(excluded.length)warnings.push(`Se han descartado ${excluded.length} filas de secciones que nunca salen a caja (Horno, Pescadería o Charcutería).`);
+  const seenNames=new Map();
+  for(const p of relevant){
+    const key=p.ocrName&&!p.nameUncertain?nameKey(p.ocrName):'';
+    if(key&&seenNames.has(key)){p.duplicateName=true;seenNames.get(key).duplicateName=true;}
+    else if(key)seenNames.set(key,p);
+  }
+  if(relevant.some(p=>p.duplicateName))warnings.push('Hay un nombre repetido en la misma cara. Comprueba si es la misma persona leída dos veces o dos personas con el mismo nombre.');
+  if(relevant.some(p=>p.isolatedCash))warnings.push('Hay una fila con una sola casilla de caja. Comprueba esa media hora en la foto antes de usar la hoja.');
+  if(relevant.some(p=>p.sectionKind==='fruta'))warnings.push('Hay una fila de Fruta y Verdura con caja. Normalmente no sale a caja: compruébala en la foto.');
+  if(relevant.some(p=>!p.sectionReliable))warnings.push('No se ha podido confirmar la sección de alguna fila con caja. Comprueba que no sea de Horno, Pescadería o Charcutería.');
+  for(const p of relevant){if(p.nameUncertain)warnings.push(`Comprueba el nombre de una fila de la cara ${photo.id==='front'?'delantera':'trasera'}.`);if(!p.states.includes('descanso'))warnings.push(`No se ha confirmado el descanso de ${p.name}.`);}
+  let date=null;if(photo.id==='front'){const dateCanvas=factory(Math.round(img.width*.40*3),Math.round(img.height*.075*3));dateCanvas.getContext('2d').drawImage(canvas,img.width*.055,img.height*.012,img.width*.40,img.height*.075,0,0,dateCanvas.width,dateCanvas.height);normalizeCanvas(dateCanvas);const dateRead=await worker.recognize(dateCanvas);const match=dateRead.data.text.match(/\b(\d{2})[/.](\d{2})[/.](20\d{2})\b/);if(match){const proposed=`${match[3]}-${match[2]}-${match[1]}`;if(!Number.isNaN(Date.parse(proposed)))date=proposed;}}
+  onProgress('Lectura de filas terminada',1);return {people:relevant,warnings,diagnostics:{readerVersion:READER_VERSION,sections:layout.sections.length,rows:allRows.length,scales:layout.sections.map(s=>s.anchors?.map(a=>({time:a.time,x:a.x}))||[]),alignment:{a:alignment.a,b:alignment.b,score:alignment.score},amCandidates:amRows.length,amConfirmed:amRows.filter(a=>a.shapeConfirmed).length,detectedCashiers:relevant.length,unnamedCashiers:relevant.filter(p=>p.name.startsWith('Nombre pendiente')).length,layoutWarnings:layout.warnings.length,sectionKinds:layout.sections.map(s=>s.labelKind||'sin-confirmar'),excludedUntouchable:excluded.length,duplicateNames:relevant.filter(p=>p.duplicateName).length,isolatedCash:relevant.filter(p=>p.isolatedCash).length,quality:quality.metrics},date};
+}
+export function detectHourAnchors(img,section){
+  const hits=[];for(let x=section.left;x<=section.right;x++){const y0=section.path[x],bg=Math.max(mean(pixel(img,x,y0-25,2,1)),mean(pixel(img,x,y0+10,2,1)));let count=0;for(let dy=-19;dy<=-3;dy++){const y=Math.round(y0+dy),i=(y*img.width+x)*4,r=img.data[i],g=img.data[i+1],b=img.data[i+2];if((r+g+b)/3<bg-24&&Math.max(r,g,b)-Math.min(r,g,b)<35)count++;}hits.push(count>=1);}
+  const groups=[];let start=-1,last=-1;for(let i=0;i<=hits.length+2;i++){if(hits[i]){if(start<0)start=i;last=i;}else if(start>=0&&i-last>2){if(last-start>=1&&last-start<section.step*.9)groups.push({left:section.left+start,right:section.left+last,width:last-start+1});start=-1;}}
+  const slots=new Map();for(const g of groups){const hour=Math.round((g.left-section.left-section.step*.17)/(section.step*2))+5;if(hour<5||hour>24)continue;const expected=section.left+(hour-5)*section.step*2;if(Math.abs(g.left-expected)>section.step*.8)continue;const old=slots.get(hour);if(!old||Math.abs(g.left-expected)<Math.abs(old.left-expected))slots.set(hour,g);}
+  const first=slots.get(5),pad=first?Math.max(0,Math.min(section.step*.35,first.left-section.left)):section.step*.12;const anchors=[...slots.entries()].map(([hour,g])=>({time:hour*60,x:g.left-pad})).sort((a,b)=>a.time-b.time);return anchors.length>=12?anchors:[];
+}
+
+// Compare downscaled pixels rather than file names: two exports of the same
+// photo can have different encodings. Require both brightness and structure.
+export function nearDuplicateMot(a,b){
+  if(a.length!==b.length||a.length<64)return false;
+  const n=a.length,ma=a.reduce((s,v)=>s+v,0)/n,mb=b.reduce((s,v)=>s+v,0)/n;
+  let varianceA=0,varianceB=0,covariance=0,difference=0;
+  for(let i=0;i<n;i++){
+    const x=a[i]-ma,y=b[i]-mb;
+    varianceA+=x*x;varianceB+=y*y;covariance+=x*y;difference+=Math.abs(a[i]-b[i]);
+  }
+  return varianceA>n*64&&varianceB>n*64&&difference/n<9&&covariance/Math.sqrt(varianceA*varianceB)>.96;
+}
