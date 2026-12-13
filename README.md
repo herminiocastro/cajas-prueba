@@ -39,7 +39,7 @@ No abrir `site/index.html` con doble clic: el lector necesita un origen HTTP/HTT
 
 ## Publicar gratis en GitHub Pages
 
-Repositorio: `herminiocastro/organizador-cajas`. La publicación se realiza mediante el workflow de GitHub Pages.
+Repositorio: `herminiocastro/cajas-prueba`. La publicación se realiza mediante el workflow de GitHub Pages.
 
 - Subir el contenido completo de esta carpeta, incluida `.github/workflows/pages.yml`.
 - En GitHub: Settings → Pages → Source → GitHub Actions.
