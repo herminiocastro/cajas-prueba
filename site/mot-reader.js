@@ -1,6 +1,6 @@
 // Geometry is measured from the photographed MOT, never from employee names or a saved rota.
 import {slots,cleanName,clock} from './engine.js';
-export const READER_VERSION=7;
+export const READER_VERSION=8;
 const median=a=>{if(!a.length)return 0;const b=[...a].sort((x,y)=>x-y);return b[Math.floor(b.length/2)];};
 function integral(values,w,h){const out=new Uint32Array((w+1)*(h+1));for(let y=0;y<h;y++){let sum=0;for(let x=0;x<w;x++){sum+=values[y*w+x];out[(y+1)*(w+1)+x+1]=out[y*(w+1)+x+1]+sum;}}return out;}
 function area(sum,w,h,x,y,rx,ry){const l=Math.max(0,x-rx),r=Math.min(w,x+rx+1),t=Math.max(0,y-ry),b=Math.min(h,y+ry+1),s=w+1;return {sum:sum[b*s+r]-sum[t*s+r]-sum[b*s+l]+sum[t*s+l],n:(r-l)*(b-t)};}
@@ -15,7 +15,13 @@ export function detectLayout(img){
   const {width:w,height:h,data}=img,mask=new Uint8Array(w*h),gray=new Uint8Array(w*h);
   for(let y=0;y<h;y++)for(let x=0;x<w;x++){const i=y*w+x,p=i*4,r=data[p],g=data[p+1],b=data[p+2];gray[i]=(r+g+b)/3;if(x>w*.18&&x<w*.97&&y>h*.05&&palette(r,g,b)&&gray[i]<245)mask[i]=1;}
   img.gray=gray;
-  const connected=components(close(mask,w,h),w,h),headers=[];
+  // The clock scale is a thin coloured line; employee cells are much taller.
+  // Keeping only short vertical runs stops tall cells (and a dark green
+  // uniform behind the sheet) from bridging several scales into one blob,
+  // which hid whole sections on wrinkled photos.
+  const thin=new Uint8Array(mask.length),maxRun=Math.max(5,Math.round(w*.0075));
+  for(let x=0;x<w;x++){let y=0;while(y<h){if(!mask[y*w+x]){y++;continue;}let y2=y;while(y2<h&&mask[y2*w+x])y2++;if(y2-y<=maxRun)for(let k=y;k<y2;k++)thin[k*w+x]=1;y=y2;}}
+  const connected=components(close(thin,w,h),w,h),headers=[];
   for(const c of connected.items){if(c.right-c.left<w*.5||c.bottom-c.top>h*.065)continue;let yellow=0,pink=0;const path=new Float64Array(w);path.fill(NaN);for(let x=c.left;x<=c.right;x++){const ys=[];for(let y=c.top;y<=c.bottom;y++)if(connected.labels[y*w+x]===c.id){ys.push(y);const p=(y*w+x)*4,r=data[p],g=data[p+1],b=data[p+2];if(g-b>22&&r-b>25)yellow++;if(r-g>18&&Math.abs(g-b)<18)pink++;}if(ys.length)path[x]=median(ys);}if(Math.min(yellow,pink)<40)continue;
     let left=c.left,right=c.right;
     for(const direction of [-1,1]){let x=direction<0?left:right,gap=0;const recent=[];for(let j=5;j>=0;j--){const k=x-direction*j;if(k>=0&&k<w&&Number.isFinite(path[k]))recent.push(path[k]);}while(x>w*.18&&x<w*.97){x+=direction;const differences=recent.slice(1).map((v,i)=>v-recent[i]),slope=Math.max(-1,Math.min(1,median(differences))),expected=recent.at(-1)+slope;let best=-1,distance=Infinity;for(let y=Math.max(0,Math.round(expected)-18);y<=Math.min(h-1,Math.round(expected)+18);y++)if((mask[y*w+x]||(direction>0&&c.right-c.left<w*.70&&data[(y*w+x)*4+1]>data[(y*w+x)*4]+6&&data[(y*w+x)*4+1]>data[(y*w+x)*4+2]-12&&gray[y*w+x]<190))&&Math.abs(y-expected)<distance){best=y;distance=Math.abs(y-expected);}if(best>=0){path[x]=best;recent.push(best);if(recent.length>8)recent.shift();gap=0;if(direction<0)left=x;else right=x;}else if(++gap>15)break;}}
@@ -40,8 +46,25 @@ export function detectLayout(img){
     const upper=header.path[header.left]+8,lower=distinct[j+1]?distinct[j+1].path[distinct[j+1].left]-8:h*.95,candidates=circles.filter(c=>c.y>upper&&c.y<lower).sort((a,b)=>a.y-b.y);
     if(rows.length===candidates.length)rows.forEach((r,i)=>r.circle=candidates[i]);
     else {const used=new Set();for(const r of rows){const expected=header.path[header.left]+r.offset,best=candidates.filter(c=>!used.has(c)).sort((a,b)=>Math.abs(a.y-expected)-Math.abs(b.y-expected))[0];if(best&&Math.abs(best.y-expected)<h*.022){r.circle=best;used.add(best);}}}
-    for(const row of rows)if(!row.circle)warnings.push('Hay una fila de horario cuyo nombre no se ha podido situar.');
-    sections.push({...header,step,rows:rows.filter(r=>r.circle),detectedRows:rows.length});
+    // A handwritten note over the hours circle must not delete the whole
+    // row: keep it with a synthesised circle position and let the name OCR
+    // and review flags decide. Dropping it silently lost real cashiers.
+    const circleX=candidates.length?median(candidates.map(c=>c.x)):w*.21;
+    const matched=rows.filter(r=>r.circle),shift=matched.length?median(matched.map(r=>r.circle.y-(header.path[header.left]+r.offset))):0;
+    const offsetDiffs=rows.slice(1).map((r,i)=>r.offset-rows[i].offset).filter(d=>d>8&&d<=45),spacing=offsetDiffs.length?median(offsetDiffs):30;
+    // Employee rows form a contiguous ladder. Ink bands separated from the
+    // ladder by a large gap are background (floor, clothing) or the next
+    // heading. Keep ladder groups anchored by a real hours circle; with no
+    // circle at all in the section, keep the first ladder under the scale.
+    const groups=[];for(const row of rows){if(!groups.length||row.offset-groups.at(-1).at(-1).offset>1.8*spacing)groups.push([row]);else groups.at(-1).push(row);}
+    const anchored=groups.filter(g=>g.some(r=>r.circle));
+    const keptRows=(anchored.length?anchored.flat():groups[0]||[]).filter(row=>{
+      if(row.circle)return true;
+      row.circle={x:circleX,y:header.path[header.left]+row.offset+shift,width:0,height:0,synthetic:true};
+      warnings.push('Hay una fila de horario cuyo nombre no se ha podido situar.');
+      return true;
+    });
+    sections.push({...header,step,rows:keptRows,detectedRows:rows.length});
   }
   return {width:w,height:h,sections,warnings};
 }
@@ -100,7 +123,19 @@ export function refineNameReadings(original,additional){
   const key=nameKey(refined.name);
   return key&&key!==nameKey(first.name)&&additional.filter(r=>nameKey(r.name)===key&&r.confidence>=50).length<2?first:refined;
 }
-function nameAlignment(layout,lines){const circles=layout.sections.flatMap(s=>s.rows.map(r=>r.circle));const hints=lines.filter(l=>plausibleName(l.text)).map(l=>({y:(l.bbox.y0+l.bbox.y1)/2}));let best={score:-1,a:1,b:0};for(let a=.94;a<=1.041;a+=.0025)for(let b=-30;b<=30;b++){let score=0;for(const circle of circles){const distance=Math.min(...hints.map(l=>Math.abs(a*circle.y+b-l.y)),100);score+=Math.max(0,1-(distance/9)**2);}if(score>best.score)best={score,a,b};}const reliable=best.score>=Math.min(5,circles.length*.5);return {...best,...(!reliable?{a:1,b:0}:{}),reliable};}
+// The transform only corrects a slight vertical drift of the name column;
+// a wider search overfits a few hint lines and shifts patches by a full row.
+export function nameAlignment(layout,lines){const circles=layout.sections.flatMap(s=>s.rows.map(r=>r.circle));const hints=lines.filter(l=>plausibleName(l.text)).map(l=>({y:(l.bbox.y0+l.bbox.y1)/2}));let best={score:-1,a:1,b:0};for(let a=.985;a<=1.0151;a+=.0025)for(let b=-15;b<=15;b++){let score=0;for(const circle of circles){const distance=Math.min(...hints.map(l=>Math.abs(a*circle.y+b-l.y)),100);score+=Math.max(0,1-(distance/9)**2);}if(score>best.score)best={score,a,b};}
+// Reliability is evidence from matched name lines, not a fraction of all
+// rows: on a full sheet most rows have no plausible hint line, so the old
+// threshold blanket-pended every name even when several matched exactly.
+const matched=circles.filter(c=>hints.some(l=>Math.abs(best.a*c.y+best.b-l.y)<=6)).length;
+// Identity is the printed geometry: if several hint lines already sit on
+// their circles with no transform, per-row OCR agreement is the gate, and
+// blanket-pending every name only hides correct readings.
+let identityScore=0;for(const circle of circles){const distance=Math.min(...hints.map(l=>Math.abs(circle.y-l.y)),100);identityScore+=Math.max(0,1-(distance/9)**2);}
+const reliable=matched>=4||identityScore>=2.5||best.score>=Math.min(5,circles.length*.5);
+return {...best,matched,identityScore,...(!reliable?{a:1,b:0}:{}),reliable};}
 export function classifyMotCell(p,bg){
   const ratio=mean(p)/Math.max(30,mean(bg)),relative=p.map((v,k)=>v/Math.max(30,bg[k])),chroma=(Math.max(...relative)-Math.min(...relative))*255;
   if(ratio>.94)return 'fuera';
@@ -150,7 +185,15 @@ export async function readMotPhoto(photo,worker,{canvasFactory,onProgress=()=>{}
   const factory=canvasFactory||((w,h)=>{const c=document.createElement('canvas');c.width=w;c.height=h;return c;}),canvas=photo.canvas,ctx=canvas.getContext('2d',{willReadFrequently:true}),img=ctx.getImageData(0,0,canvas.width,canvas.height),layout=detectLayout(img),allRows=layout.sections.flatMap((section,sectionIndex)=>section.rows.map((row,rowIndex)=>({section,row,sectionIndex,rowIndex}))),warnings=[...layout.warnings];
   if(!allRows.length)throw new Error('Se ve la escala, pero no se han podido situar las filas. Prueba una foto completa y más recta.');
   photo.layout=layout;photo.raw=img;onProgress('Localizadas las filas y las escalas del MOT',.12);
-  for(const section of layout.sections){section.anchors=detectHourAnchors(img,section);if(!section.anchors.length)warnings.push('Una escala de horas necesita comprobación.');}
+  for(const section of layout.sections)section.anchors=detectHourAnchors(img,section);
+  // All scales on one face share the same printed time grid. If one scale's
+  // hour marks are unreadable (fold/handwriting), borrow a sibling scale's
+  // anchors instead of falling back to a uniform grid that shifts cells.
+  const donor=layout.sections.filter(s=>s.anchors.length>=8).sort((a,b)=>b.anchors.length-a.anchors.length)[0];
+  for(const section of layout.sections){
+    if(!section.anchors.length&&donor&&Math.abs(section.left-donor.left)<20&&Math.abs(section.step-donor.step)<donor.step*.12){section.anchors=donor.anchors;section.anchorsBorrowed=true;}
+    if(!section.anchors.length)warnings.push('Una escala de horas necesita comprobación.');
+  }
   const x=Math.round(img.width*.055),y=Math.round(img.height*.08),right=Math.min(img.width*.23,median(allRows.map(r=>r.row.circle.x))+img.width*.025),cw=Math.round(right-x),ch=Math.round(img.height*.86),scale=4,hintCanvas=factory(cw*scale,ch*scale);hintCanvas.getContext('2d').drawImage(canvas,x,y,cw,ch,0,0,hintCanvas.width,hintCanvas.height);normalizeCanvas(hintCanvas);
   await worker.setParameters({tessedit_pageseg_mode:'6',preserve_interword_spaces:'1'});const hints=await worker.recognize(hintCanvas,{}, {text:true,tsv:true}),hintWords=tsvWords(hints.data.tsv,{x,y,scale}),hintLines=textLines(hintWords),alignment=nameAlignment(layout,hintLines);
   photo.nameAlignment=alignment;
@@ -233,7 +276,7 @@ export function detectHourAnchors(img,section){
   const hits=[];for(let x=section.left;x<=section.right;x++){const y0=section.path[x],bg=Math.max(mean(pixel(img,x,y0-25,2,1)),mean(pixel(img,x,y0+10,2,1)));let count=0;for(let dy=-19;dy<=-3;dy++){const y=Math.round(y0+dy),i=(y*img.width+x)*4,r=img.data[i],g=img.data[i+1],b=img.data[i+2];if((r+g+b)/3<bg-24&&Math.max(r,g,b)-Math.min(r,g,b)<35)count++;}hits.push(count>=1);}
   const groups=[];let start=-1,last=-1;for(let i=0;i<=hits.length+2;i++){if(hits[i]){if(start<0)start=i;last=i;}else if(start>=0&&i-last>2){if(last-start>=1&&last-start<section.step*.9)groups.push({left:section.left+start,right:section.left+last,width:last-start+1});start=-1;}}
   const slots=new Map();for(const g of groups){const hour=Math.round((g.left-section.left-section.step*.17)/(section.step*2))+5;if(hour<5||hour>24)continue;const expected=section.left+(hour-5)*section.step*2;if(Math.abs(g.left-expected)>section.step*.8)continue;const old=slots.get(hour);if(!old||Math.abs(g.left-expected)<Math.abs(old.left-expected))slots.set(hour,g);}
-  const first=slots.get(5),pad=first?Math.max(0,Math.min(section.step*.35,first.left-section.left)):section.step*.12;const anchors=[...slots.entries()].map(([hour,g])=>({time:hour*60,x:g.left-pad})).sort((a,b)=>a.time-b.time);return anchors.length>=12?anchors:[];
+  const first=slots.get(5),pad=first?Math.max(0,Math.min(section.step*.35,first.left-section.left)):section.step*.12;const anchors=[...slots.entries()].map(([hour,g])=>({time:hour*60,x:g.left-pad})).sort((a,b)=>a.time-b.time);return anchors.length>=8?anchors:[];
 }
 
 // Compare downscaled pixels rather than file names: two exports of the same

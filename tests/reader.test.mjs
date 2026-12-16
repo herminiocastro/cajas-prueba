@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {classifyMotCell,detectLayout,detectHourAnchors,timeX,sampleMotRow,employeeName,nearDuplicateMot} from '../site/mot-reader.js';
+import {classifyMotCell,detectLayout,detectHourAnchors,timeX,sampleMotRow,employeeName,nearDuplicateMot,nameAlignment} from '../site/mot-reader.js';
 function fixture(){
  const width=1000,height=1400,data=new Uint8ClampedArray(width*height*4);data.fill(245);for(let i=3;i<data.length;i+=4)data[i]=255;
  const paint=(x,y,rgb)=>{x=Math.round(x);y=Math.round(y);if(x<0||x>=width||y<0||y>=height)return;const p=(y*width+x)*4;data[p]=rgb[0];data[p+1]=rgb[1];data[p+2]=rgb[2];};
@@ -51,4 +51,29 @@ test('similar copies of one face are rejected, but distinct grids and blank phot
  assert.equal(nearDuplicateMot(first,other),false);
  assert.equal(nearDuplicateMot(first,other.slice(0,100)),false);
  assert.equal(nearDuplicateMot(first.map(()=>130),first.map(()=>130)),false);
+});
+
+test('tall task cells bridging two scales do not hide the lower section',()=>{
+ const img=fixture(),{width,data}=img;
+ const paint=(x,y,rgb)=>{const p=(Math.round(y)*width+Math.round(x))*4;data[p]=rgb[0];data[p+1]=rgb[1];data[p+2]=rgb[2];};
+ // Second scale lower down, joined to the first by a tall green block like
+ // a dark uniform behind a wrinkled sheet.
+ for(let x=220;x<=950;x++){const hour=5+(x-220)/730*19,rgb=hour<9||hour>=21?[125,153,121]:hour>=11&&hour<14?[185,142,142]:[203,186,110];for(let dy=-2;dy<=2;dy++)paint(x,760+dy,rgb);}
+ for(let x=300;x<340;x++)for(let y=170;y<760;y++)paint(x,y,[60,110,60]);
+ const layout=detectLayout(img);assert.equal(layout.sections.length,2);
+});
+test('a row whose hours circle is covered is kept with a synthesised circle',()=>{
+ const img=fixture(),{width,data}=img;
+ // Cover the first row circle (handwritten note over it in real photos).
+ for(let x=185;x<=212;x++)for(let y=185;y<=215;y++){const p=(y*width+x)*4;data[p]=data[p+1]=data[p+2]=245;}
+ const layout=detectLayout(img),rows=layout.sections[0].rows;
+ assert.equal(rows.length,3);assert.ok(rows.some(r=>r.circle.synthetic));
+});
+test('name alignment is reliable when several name lines match row circles',()=>{
+ const layout={sections:[{rows:Array.from({length:16},(_,i)=>({circle:{x:200,y:100+i*30}}))}]};
+ const line=y=>({text:'Alicia Perez',bbox:{y0:y-5,y1:y+5}});
+ const matched=nameAlignment(layout,[100,160,220,280,340].map(line));
+ assert.equal(matched.reliable,true);assert.ok(matched.matched>=4);
+ const unmatched=nameAlignment(layout,[line(1000),line(1100)]);
+ assert.equal(unmatched.reliable,false);
 });
