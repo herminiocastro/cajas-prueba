@@ -1,6 +1,6 @@
 // Geometry is measured from the photographed MOT, never from employee names or a saved rota.
 import {slots,cleanName,clock} from './engine.js';
-export const READER_VERSION=12;
+export const READER_VERSION=13;
 // The reader geometry (row bands, hour anchors, name patches) is tuned and
 // validated around 1206px wide. A phone photo downscaled only to 1800px
 // reads differently from the same photo at 1206px, so the app normalises
@@ -265,9 +265,13 @@ export function sampleMotRow(img,section,row,amWords=[]){
 }
 export function namePatch(img,circle,alignment,dy=0,binary=false,leftHint=null,contrast=2.2,height=24){
   const imageWidth=positiveInt(img?.width),imageHeight=positiveInt(img?.height);
-  height=clamp(Math.round(finite(height,24)),1,64);contrast=clamp(contrast,-10,10);
-  const circleX=clamp(circle?.x,imageWidth*.21,0,imageWidth),circleY=clamp(circle?.y,0,0,imageHeight);
-  const alignA=clamp(alignment?.a,1,.5,1.5),alignB=clamp(alignment?.b,0,-imageHeight,imageHeight);
+  height=clamp(Math.round(finite(height,24)),1,64);contrast=clamp(finite(contrast,2.2),-10,10);
+  // clamp(value,min,max): the fallback for a missing coordinate goes
+  // through finite() first. Passing it as the second argument made min
+  // the fallback and max 0, collapsing every name patch to 1px wide in
+  // v12, so no name could ever be read from its own crop.
+  const circleX=clamp(finite(circle?.x,imageWidth*.21),0,imageWidth),circleY=clamp(finite(circle?.y),0,imageHeight);
+  const alignA=clamp(finite(alignment?.a,1),.5,1.5),alignB=clamp(finite(alignment?.b),-imageHeight,imageHeight);
   let right=clamp(Math.round(circleX-imageWidth*.01),1,imageWidth);
   let left=Math.round(finite(leftHint,imageWidth*.055));
   // A hint line can start at or beyond the hours circle when the sheet is

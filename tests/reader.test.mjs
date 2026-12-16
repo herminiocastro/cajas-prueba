@@ -124,3 +124,15 @@ test('a failing auxiliary OCR pass is skipped instead of crashing the reading',a
   assert.ok(reading.diagnostics.skippedPasses.length>=3);
   assert.ok(reading.warnings.some(w=>w.includes('Se ha saltado una comprobación')));
 });
+test('a normal name patch contains the printed name column, not a blank sliver',()=>{
+  // Regression: v12 passed the coordinate fallback as clamp's minimum and
+  // 0 as its maximum, collapsing every patch to 1px wide. The strip pass
+  // still read names as suggestions, but with no agreeing crop every name
+  // stayed pending on gallery photos.
+  const img={width:1206,height:1608,data:new Uint8ClampedArray(1206*1608*4).fill(255)};
+  for(let x=80;x<190;x+=6)for(let y=294;y<307;y++){const p=(y*img.width+x)*4;img.data[p]=img.data[p+1]=img.data[p+2]=30;}
+  const patch=namePatch(img,{x:253,y:300},{a:1,b:0});
+  assert.ok(patch.width>600,`patch width ${patch.width}`);
+  let ink=0;for(let i=0;i<patch.data.length;i+=4)if(patch.data[i]<128)ink++;
+  assert.ok(ink>1000,`patch ink ${ink}`);
+});
