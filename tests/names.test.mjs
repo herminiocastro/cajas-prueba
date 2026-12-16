@@ -114,3 +114,29 @@ test('a misread uncommon first name stays pending instead of becoming a person',
   const ok=chooseNameReadings([{name:'Noemi Ejemplo',confidence:73},{name:'Noemi Ejemplo',confidence:71}]);
   assert.equal(ok.uncertain,false);
 });
+
+import {assignSectionKinds,NON_CASHIER_SECTIONS} from '../site/mot-reader.js';
+test('fuzzy section headings and fixed sheet order identify every section',()=>{
+  assert.equal(sectionKindFromLabel('Horo',85).kind,'horno');
+  assert.equal(sectionKindFromLabel('Horo',85).reliable,true);
+  assert.equal(sectionKindFromLabel('Pertumeria',62).kind,'perfumeria');
+  assert.equal(sectionKindFromLabel('NTC/NSD',87).kind,'ntc');
+  const front=assignSectionKinds([
+    [sectionKindFromLabel('Cajas',93)],[sectionKindFromLabel('Pescado',96)],[],
+    [sectionKindFromLabel('Carne',95)],[sectionKindFromLabel('Charcuteria',90)]]);
+  assert.deepEqual(front.map(s=>s.kind),['cajas','pescaderia','horno','carne','charcuteria']);
+  assert.equal(front[2].inferred,true);assert.equal(front[2].reliable,true);
+  const back=assignSectionKinds([[],[sectionKindFromLabel('Fruta',86)],[sectionKindFromLabel('Pertumeria',62)],[sectionKindFromLabel('NTC',87)],[]]);
+  assert.deepEqual(back.map(s=>s.kind),['listo','fruta','perfumeria','ntc','organizador']);
+  // One anchor is not enough to invent the rest of the sheet.
+  const weak=assignSectionKinds([[],[sectionKindFromLabel('Fruta',86)],[],[],[]]);
+  assert.equal(weak[4].kind,'');
+  assert.ok(NON_CASHIER_SECTIONS.includes('fruta'));
+  assert.ok(NON_CASHIER_SECTIONS.includes('organizador'));
+});
+test('a surname one letter from a common surname stays pending',()=>{
+  const wrong=chooseNameReadings([{name:'Lucia Garcua',confidence:91},{name:'Lucia Garcua',confidence:89},{name:'Lucia Garcua',confidence:90}]);
+  assert.equal(wrong.uncertain,true);
+  const right=chooseNameReadings([{name:'Lucia Garcia',confidence:91},{name:'Lucia Garcia',confidence:89}]);
+  assert.equal(right.uncertain,false);
+});

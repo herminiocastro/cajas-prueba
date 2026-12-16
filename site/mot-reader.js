@@ -1,6 +1,6 @@
 // Geometry is measured from the photographed MOT, never from employee names or a saved rota.
 import {slots,cleanName,clock} from './engine.js';
-export const READER_VERSION=10;
+export const READER_VERSION=11;
 // The reader geometry (row bands, hour anchors, name patches) is tuned and
 // validated around 1206px wide. A phone photo downscaled only to 1800px
 // reads differently from the same photo at 1206px, so the app normalises
@@ -106,15 +106,51 @@ export function resolveReadName(reading,index,alignmentReliable=true){
   const uncertain=!suggestion||reading.uncertain||!alignmentReliable;
   return {name:uncertain?`Nombre pendiente ${index+1}`:suggestion,ocrName:suggestion,nameUncertain:uncertain};
 }
+const SECTION_KEYWORDS={cajas:['cajas','caja'],pescaderia:['pescado','pescaderia'],horno:['horno'],carne:['carne','carniceria'],charcuteria:['charcuteria'],fruta:['fruta','verdura'],listo:['listo'],perfumeria:['perfumeria'],ntc:['ntc','nsd'],organizador:['organizador'],gerente:['gerente']};
 export function sectionKindFromLabel(text,confidence=0){
   const label=String(text||'').normalize('NFD').replace(/\p{M}/gu,'').toLocaleLowerCase('es');
-  const kinds=[['charcuteria',/charcuteria|charcu/],['pescaderia',/pescaderia|pescado/],['horno',/\bhorno\b/],['fruta',/fruta|verdura/],['carne',/\bcarne\b|carniceria/],['listo',/listo para comer/],['cajas',/\bcajas?\b/],['organizador',/organizador/],['gerente',/gerente/]];
-  const found=kinds.filter(([,re])=>re.test(label)).map(([k])=>k);
+  const tokens=label.split(/[^a-z0-9]+/).filter(Boolean),scores=new Map();
+  for(const [kind,keywords] of Object.entries(SECTION_KEYWORDS))for(const keyword of keywords)for(const token of tokens){
+    let score=0;
+    if(token===keyword||(keyword.length>=6&&token.startsWith(keyword.slice(0,6))))score=confidence;
+    else if(confidence>=45&&nameDistance(token,keyword)*Math.max(token.length,keyword.length)<=1)score=confidence*.85;
+    else if(confidence>=60&&keyword.length>=8&&nameDistance(token,keyword)*Math.max(token.length,keyword.length)<=2)score=confidence*.7;
+    if(score>(scores.get(kind)||0))scores.set(kind,score);
+  }
+  const ranked=[...scores.entries()].sort((a,b)=>b[1]-a[1]),found=ranked.filter(([,score])=>score>=35).map(([kind])=>kind);
   // Only an unambiguous, confidently read label may exclude a row. Anything
-  // else is reported for review and nobody is removed on a guess.
-  return {kind:found.length===1?found[0]:'',reliable:found.length===1&&confidence>=55,found};
+  // else is reported for review and nobody is removed on a guess. A fuzzy
+  // match (Horo -> Horno, Pertumeria -> Perfumeria) needs the same margin.
+  const reliable=ranked.length===1?ranked[0][1]>=55:ranked[0]?.[1]>=55&&ranked[0][1]-ranked[1][1]>=18;
+  return {kind:reliable||found.length===1?ranked[0]?.[0]||'':'',reliable:Boolean(reliable),found};
 }
 export const UNTOUCHABLE_SECTIONS=['horno','pescaderia','charcuteria'];
+// Sections that never supply a normal cashier on this sheet. Fruta only
+// helps punctually when there are queues, and Organizador is not a till
+// section; both are excluded by default and can be added back manually.
+export const NON_CASHIER_SECTIONS=[...UNTOUCHABLE_SECTIONS,'fruta','organizador'];
+const SECTION_SEQUENCES=[
+  ['cajas','pescaderia','horno','carne','charcuteria'],
+  ['listo','fruta','perfumeria','ntc','organizador']
+];
+// The printed sheet order is fixed. When at least two headings on a face
+// match one known sequence at their exact positions, the remaining
+// headings (cropped at the sheet edge, or too faint for OCR) are identified
+// by position instead of being left unconfirmed, which used to let
+// Horno/Fruta/Organizador rows through as cashiers.
+export function assignSectionKinds(readings){
+  const chosen=readings.map(list=>{
+    const reliable=[...new Map(list.filter(r=>r.reliable&&r.kind).map(r=>[r.kind,r])).values()];
+    return reliable.length===1?{kind:reliable[0].kind,reliable:true,inferred:false}:{kind:'',reliable:false,inferred:false};
+  });
+  for(const sequence of SECTION_SEQUENCES){
+    if(sequence.length!==readings.length)continue;
+    const anchors=chosen.filter((c,i)=>c.kind===sequence[i]).length;
+    const conflicts=chosen.filter((c,i)=>c.kind&&c.kind!==sequence[i]).length;
+    if(anchors>=2&&!conflicts)return sequence.map((kind,i)=>chosen[i].kind?chosen[i]:{kind,reliable:true,inferred:true});
+  }
+  return chosen;
+}
 export function assessPhotoQuality(img){
   const {width:w,height:h,data}=img;if(!w||!h||!data?.length)return {warnings:['No se ha podido comprobar la calidad de la imagen.'],metrics:{}};
   const step=Math.max(1,Math.floor(Math.max(w,h)/700));let n=0,sum=0,sumSq=0,glare=0,dark=0,gradient=0,gradientN=0,previous=null,chromaSum=0;
@@ -136,6 +172,7 @@ function nameDistance(a,b){let row=Array.from({length:b.length+1},(_,i)=>i);for(
 // confidence is usually a misreading, not a person. It stays pending with
 // its suggestion; confirmed names are remembered by the app per device.
 const COMMON_FIRST_NAMES=new Set(('maria jose antonio manuel francisco juan david javier daniel carlos jesus alejandro miguel angel rafael pedro pablo sergio fernando jorge alberto alvaro adrian ruben ivan oscar raul enrique vicente ignacio joaquin santiago andres eduardo roberto marcos diego hugo mario hector victor samuel guillermo gabriel jaime tomas agustin salvador ramon alfonso domingo emilio cesar gonzalo felipe roberto erik eric kike enrique abigail vanesa vanessa noemi regina raquel iciar esther sonia sheila carmen laura beatriz susana ana isabel cristina laura marta elena pilar dolores mercedes francisca antonia isabel rosa manuela concepcion josefa teresa encarnacion lucia alba marina claudia patricia silvia nuria irene rocio beatriz amparo yolanda eva sara paula andrea natalia alicia monica veronica olga sandra raquel miriam susana noelia aroa clara olga marta vanesa abigail libia').split(' '));
+const COMMON_SURNAMES=new Set(('garcia fernandez gonzalez rodriguez lopez martinez sanchez perez gomez martin jimenez ruiz hernandez diaz moreno alvarez munoz romero alonso gutierrez navarro torres dominguez vazquez ramos gil serrano blanco suarez molina ortega delgado castro ortiz rubio marin sanz nunez iglesias medina garrido santos castillo lozano guerrero cano prieto mendez cruz flores gallego cabrera calvo leon marquez herrera pena vidal fuentes carrasco caballero reyes aguilar pascual herrero montero hidalgo gimenez ibanez ferrer duran santiago benitez mora vicente vargas arias crespo roman pastor soto saez velasco moya soler parra bravo gallardo rojas nieto marcos santana vicente menendez escaladas angulo amago').split(' '));
 export function chooseNameReadings(readings){
   const choices=readings.filter(r=>plausibleName(r.name)).map(r=>({...r,name:employeeName(r.name),key:nameKey(employeeName(r.name))}));
   if(!choices.length)return {name:'',confidence:0,uncertain:true};
@@ -148,7 +185,13 @@ export function chooseNameReadings(readings){
   const conflict=choices.some(c=>c.confidence>=80&&nameDistance(c.key,best.key)>.15);
   const first=best.name.split(' ')[0].normalize('NFD').replace(/\p{M}/gu,'').toLocaleLowerCase('es');
   const uncommon=!COMMON_FIRST_NAMES.has(first)&&best.confidence<88;
-  return {name:best.name,confidence:Math.round(best.confidence),uncertain:best.confidence<60||agreement<2||conflict||uncommon};
+  // A surname one letter away from a very common surname is a
+  // misreading, not a new person, however often the same
+  // crops repeat it. It stays pending with its suggestion; a confirmed
+  // correction is remembered by the app.
+  const words=best.name.split(' ').map(w=>w.normalize('NFD').replace(/\p{M}/gu,'').toLocaleLowerCase('es'));
+  const nearMissSurname=words.slice(1).some(w=>w.length>=6&&!COMMON_SURNAMES.has(w)&&[...COMMON_SURNAMES].some(common=>Math.abs(common.length-w.length)<=1&&nameDistance(w,common)*Math.max(w.length,common.length)<=1));
+  return {name:best.name,confidence:Math.round(best.confidence),uncertain:best.confidence<60||agreement<2||conflict||uncommon||nearMissSurname};
 }
 export function refineNameReadings(original,additional){
   const first=chooseNameReadings(original);
@@ -216,6 +259,7 @@ export function namePatch(img,circle,alignment,dy=0,binary=false,leftHint=null,c
 }
 function canvasWithData(factory,image){const canvas=factory(image.width,image.height),ctx=canvas.getContext('2d'),pixels=ctx.createImageData(image.width,image.height);pixels.data.set(image.data);ctx.putImageData(pixels,0,0);return canvas;}
 function normalizeCanvas(canvas){const ctx=canvas.getContext('2d'),image=ctx.getImageData(0,0,canvas.width,canvas.height),hist=new Uint32Array(256);for(let i=0;i<image.data.length;i+=4)hist[Math.round((image.data[i]+image.data[i+1]+image.data[i+2])/3)]++;const total=canvas.width*canvas.height;let sum=0,low=0,high=255;for(let i=0;i<256;i++){sum+=hist[i];if(sum>total*.015){low=i;break;}}sum=0;for(let i=255;i>=0;i--){sum+=hist[i];if(sum>total*.015){high=i;break;}}for(let i=0;i<image.data.length;i+=4){const v=(image.data[i]+image.data[i+1]+image.data[i+2])/3,q=Math.max(0,Math.min(255,(v-low)*255/(high-low||1)));image.data[i]=image.data[i+1]=image.data[i+2]=q;}ctx.putImageData(image,0,0);}
+function contrastCanvas(canvas){const ctx=canvas.getContext('2d'),image=ctx.getImageData(0,0,canvas.width,canvas.height);for(let i=0;i<image.data.length;i+=4){const v=(image.data[i]+image.data[i+1]+image.data[i+2])/3,q=Math.max(0,Math.min(255,255-(235-v)*2.4));image.data[i]=image.data[i+1]=image.data[i+2]=q;}ctx.putImageData(image,0,0);}
 function stripPatch(img,section,row,x,width,height=18,scale=5){const outWidth=Math.round(width*scale),outHeight=height*scale,data=new Uint8ClampedArray(outWidth*outHeight*4);for(let yy=0;yy<outHeight;yy++)for(let xx=0;xx<outWidth;xx++){const sx=Math.max(0,Math.min(img.width-1,Math.round(x+xx/scale))),sy=Math.max(0,Math.min(img.height-1,Math.round(section.path[sx]+row.offset+yy/scale-height/2))),source=(sy*img.width+sx)*4,p=(yy*outWidth+xx)*4;for(let k=0;k<3;k++)data[p+k]=img.data[source+k];data[p+3]=255;}return {width:outWidth,height:outHeight,data};}
 export async function readMotPhoto(photo,worker,{canvasFactory,onProgress=()=>{}}={}){
   const factory=canvasFactory||((w,h)=>{const c=document.createElement('canvas');c.width=w;c.height=h;return c;}),canvas=photo.canvas,ctx=canvas.getContext('2d',{willReadFrequently:true}),img=ctx.getImageData(0,0,canvas.width,canvas.height),layout=detectLayout(img),allRows=layout.sections.flatMap((section,sectionIndex)=>section.rows.map((row,rowIndex)=>({section,row,sectionIndex,rowIndex}))),warnings=[...layout.warnings];
@@ -231,29 +275,33 @@ export async function readMotPhoto(photo,worker,{canvasFactory,onProgress=()=>{}
     if(!section.anchors.length)warnings.push('Una escala de horas necesita comprobación.');
   }
   const x=Math.round(img.width*.055),y=Math.round(img.height*.08),right=Math.min(img.width*.23,median(allRows.map(r=>r.row.circle.x))+img.width*.025),cw=Math.round(right-x),ch=Math.round(img.height*.86),scale=4,hintCanvas=factory(cw*scale,ch*scale);hintCanvas.getContext('2d').drawImage(canvas,x,y,cw,ch,0,0,hintCanvas.width,hintCanvas.height);normalizeCanvas(hintCanvas);
-  await worker.setParameters({tessedit_pageseg_mode:'6',preserve_interword_spaces:'1'});const hints=await worker.recognize(hintCanvas,{}, {text:true,tsv:true}),hintWords=tsvWords(hints.data.tsv,{x,y,scale}),hintLines=textLines(hintWords),alignment=nameAlignment(layout,hintLines);
+  await worker.setParameters({tessedit_pageseg_mode:'6',preserve_interword_spaces:'1'});const hints=await worker.recognize(hintCanvas,{}, {text:true,tsv:true}),hintWords=tsvWords(hints.data.tsv,{x,y,scale});
+  // One contrast-stretched pass over the whole left strip reads the printed
+  // headings and names far better than small heading crops did (the crops
+  // returned blank for most sections, so nothing was ever excluded). Its
+  // name lines also anchor each name to its printed row, which stops a
+  // patch centred a few px low from attaching the next person's name (and
+  // break) to this row.
+  const stripWidth=Math.min(img.width,Math.round(img.width*.30)),stripScale=3,stripCanvas=factory(stripWidth*stripScale,img.height*stripScale),stripCtx=stripCanvas.getContext('2d');
+  stripCtx.fillStyle='white';stripCtx.fillRect(0,0,stripCanvas.width,stripCanvas.height);stripCtx.drawImage(canvas,0,0,stripWidth,img.height,0,0,stripCanvas.width,stripCanvas.height);contrastCanvas(stripCanvas);
+  await worker.setParameters({tessedit_pageseg_mode:'11',preserve_interword_spaces:'1'});
+  const strip=await worker.recognize(stripCanvas,{}, {text:true,tsv:true}),stripWords=tsvWords(strip.data.tsv,{scale:stripScale,x:0,y:0});
+  const hintLines=textLines(hintWords),stripLines=textLines(stripWords),alignment=nameAlignment(layout,hintLines);
   photo.nameAlignment=alignment;
   if(!alignment.reliable)warnings.push('La posición de algunos nombres necesita comprobación: los que no se lean con acuerdo entre recortes quedarán pendientes.');
   const quality=assessPhotoQuality(img);for(const warning of quality.warnings)warnings.push(warning);
-  // Read each section label from the printed heading. Only a clear label may
-  // exclude an untouchable section; an unreadable one is a review warning.
-  for(const section of layout.sections){
-    const readings=[];
-    for(const [top,height] of [[section.path[section.left]-70,62],[section.path[section.left]-35,70]]){
-      const crop=factory(Math.max(30,Math.round(section.left*3)),height*3),cctx=crop.getContext('2d');
-      cctx.fillStyle='white';cctx.fillRect(0,0,crop.width,crop.height);
-      cctx.drawImage(canvas,0,Math.max(0,Math.round(top)),section.left,height,0,0,crop.width,crop.height);
-      const read=await worker.recognize(crop,{}, {text:true,tsv:true}),words=tsvWords(read.data.tsv);
-      const plain=String(read.data.text||'').normalize('NFD').replace(/\p{M}/gu,'').toLocaleLowerCase('es');
-      const keywordConfidence=Math.max(0,...words.filter(w=>/cajas?|horno|pescado|pescaderia|charcu|fruta|verdura|carne|organizador|gerente|listo/i.test(w.text.normalize('NFD').replace(/\p{M}/gu,''))).map(w=>w.confidence));
-      readings.push(sectionKindFromLabel(plain,keywordConfidence));
-    }
-    const reliable=[...new Set(readings.filter(r=>r.reliable).map(r=>r.kind))];
-    section.labelKind=reliable.length===1?reliable[0]:'';
-    section.labelReliable=reliable.length===1;
-  }
+  // Section headings sit just above each scale. Match strip words in that
+  // band, then fill cropped/faint headings from the fixed printed order
+  // when at least two headings anchor the sequence.
+  const sectionReadings=layout.sections.map(section=>{
+    const headingY=section.path[section.left];
+    return stripWords.filter(word=>{const cy=(word.bbox.y0+word.bbox.y1)/2;return word.bbox.x0<img.width*.28&&cy>headingY-78&&cy<headingY+4;})
+      .map(word=>sectionKindFromLabel(word.text,word.confidence)).filter(r=>r.kind);
+  });
+  const assigned=assignSectionKinds(sectionReadings);
+  layout.sections.forEach((section,i)=>{section.labelKind=assigned[i].kind;section.labelReliable=assigned[i].reliable;section.labelInferred=assigned[i].inferred;});
   onProgress('Leyendo cada nombre con la fila enderezada',.3);
-  const rowHints=allRows.map(({row})=>hintLines.filter(l=>plausibleName(l.text)&&Math.abs((l.bbox.y0+l.bbox.y1)/2-(alignment.a*row.circle.y+alignment.b))<12).sort((a,b)=>b.confidence-a.confidence)[0]);
+  const rowHints=allRows.map(({row})=>[...hintLines,...stripLines].filter(l=>plausibleName(l.text)&&Math.abs((l.bbox.y0+l.bbox.y1)/2-(alignment.a*row.circle.y+alignment.b))<12).sort((a,b)=>b.confidence-a.confidence)[0]);
   const patches=allRows.map((r,i)=>namePatch(img,r.row.circle,alignment,0,false,rowHints[i]?Math.max(img.width*.025,rowHints[i].bbox.x0-12):null)),rowHeight=Math.max(...patches.map(p=>p.height))+30,batchWidth=Math.max(...patches.map(p=>p.width))+24,batch=factory(batchWidth,rowHeight*patches.length),batchCtx=batch.getContext('2d');batchCtx.fillStyle='white';batchCtx.fillRect(0,0,batch.width,batch.height);patches.forEach((p,i)=>batchCtx.drawImage(canvasWithData(factory,p),12,i*rowHeight));
   const namesRead=await worker.recognize(batch,{}, {text:true,tsv:true}),nameWords=tsvWords(namesRead.data.tsv);const nameLines=textLines(nameWords);
   const people=[],diagnostics=[];const amPatches=[],amRows=[];
@@ -302,9 +350,9 @@ export async function readMotPhoto(photo,worker,{canvasFactory,onProgress=()=>{}
   // A reliably read untouchable section (Horno/Pescadería/Charcutería) never
   // goes to a till, so its rows are excluded even if a cell looks grey.
   const candidates=people.filter(p=>p.states.includes('caja')||p.states.some((s,i)=>s==='duda'&&p.states[i+1]==='duda'));
-  const excluded=candidates.filter(p=>p.sectionReliable&&UNTOUCHABLE_SECTIONS.includes(p.sectionKind));
+  const excluded=candidates.filter(p=>p.sectionReliable&&NON_CASHIER_SECTIONS.includes(p.sectionKind));
   const relevant=candidates.filter(p=>!excluded.includes(p));
-  if(excluded.length)warnings.push(`Se han descartado ${excluded.length} filas de secciones que nunca salen a caja (Horno, Pescadería o Charcutería).`);
+  if(excluded.length)warnings.push(`Se han descartado ${excluded.length} filas de secciones que no salen a caja (Horno, Pescadería, Charcutería, Fruta y Verdura u Organizador). Si Fruta debe ayudar por colas, añádela a mano.`);
   const seenNames=new Map();
   for(const p of relevant){
     const key=p.ocrName&&!p.nameUncertain?nameKey(p.ocrName):'';
@@ -313,11 +361,10 @@ export async function readMotPhoto(photo,worker,{canvasFactory,onProgress=()=>{}
   }
   if(relevant.some(p=>p.duplicateName))warnings.push('Hay un nombre repetido en la misma cara. Comprueba si es la misma persona leída dos veces o dos personas con el mismo nombre.');
   if(relevant.some(p=>p.isolatedCash))warnings.push('Hay una fila con una sola casilla de caja. Comprueba esa media hora en la foto antes de usar la hoja.');
-  if(relevant.some(p=>p.sectionKind==='fruta'))warnings.push('Hay una fila de Fruta y Verdura con caja. Normalmente no sale a caja: compruébala en la foto.');
-  if(relevant.some(p=>!p.sectionReliable))warnings.push('No se ha podido confirmar la sección de alguna fila con caja. Comprueba que no sea de Horno, Pescadería o Charcutería.');
+  if(relevant.some(p=>!p.sectionReliable))warnings.push('No se ha podido confirmar la sección de alguna fila con caja. Comprueba que no sea de Horno, Pescadería, Charcutería, Fruta u Organizador.');
   for(const p of relevant){if(p.nameUncertain)warnings.push(`Comprueba el nombre de una fila de la cara ${photo.id==='front'?'delantera':'trasera'}.`);if(!p.states.includes('descanso'))warnings.push(`No se ha confirmado el descanso de ${p.name}.`);}
   let date=null;if(photo.id==='front'){const dateCanvas=factory(Math.round(img.width*.40*3),Math.round(img.height*.075*3));dateCanvas.getContext('2d').drawImage(canvas,img.width*.055,img.height*.012,img.width*.40,img.height*.075,0,0,dateCanvas.width,dateCanvas.height);normalizeCanvas(dateCanvas);const dateRead=await worker.recognize(dateCanvas);const match=dateRead.data.text.match(/\b(\d{2})[/.](\d{2})[/.](20\d{2})\b/);if(match){const proposed=`${match[3]}-${match[2]}-${match[1]}`;if(!Number.isNaN(Date.parse(proposed)))date=proposed;}}
-  onProgress('Lectura de filas terminada',1);return {people:relevant,warnings,diagnostics:{readerVersion:READER_VERSION,sections:layout.sections.length,rows:allRows.length,scales:layout.sections.map(s=>s.anchors?.map(a=>({time:a.time,x:a.x}))||[]),alignment:{a:alignment.a,b:alignment.b,score:alignment.score},amCandidates:amRows.length,amDetails:amRows.map(a=>({section:a.person.sourceRow?.sectionIndex,row:a.person.sourceRow?.rowIndex,cell:a.cell,shape:Boolean(a.shapeConfirmed),ocr:Boolean(a.ocrConfirmed),text:a.ocrText||''})),amConfirmed:amRows.filter(a=>a.shapeConfirmed||a.ocrConfirmed).length,detectedCashiers:relevant.length,unnamedCashiers:relevant.filter(p=>p.name.startsWith('Nombre pendiente')).length,layoutWarnings:layout.warnings.length,sectionKinds:layout.sections.map(s=>s.labelKind||'sin-confirmar'),excludedUntouchable:excluded.length,duplicateNames:relevant.filter(p=>p.duplicateName).length,isolatedCash:relevant.filter(p=>p.isolatedCash).length,quality:quality.metrics},date};
+  onProgress('Lectura de filas terminada',1);return {people:relevant,warnings,diagnostics:{readerVersion:READER_VERSION,sections:layout.sections.length,rows:allRows.length,scales:layout.sections.map(s=>s.anchors?.map(a=>({time:a.time,x:a.x}))||[]),alignment:{a:alignment.a,b:alignment.b,score:alignment.score},amCandidates:amRows.length,amDetails:amRows.map(a=>({section:a.person.sourceRow?.sectionIndex,row:a.person.sourceRow?.rowIndex,cell:a.cell,shape:Boolean(a.shapeConfirmed),ocr:Boolean(a.ocrConfirmed),text:a.ocrText||''})),amConfirmed:amRows.filter(a=>a.shapeConfirmed||a.ocrConfirmed).length,detectedCashiers:relevant.length,unnamedCashiers:relevant.filter(p=>p.name.startsWith('Nombre pendiente')).length,layoutWarnings:layout.warnings.length,sectionKinds:layout.sections.map(s=>s.labelKind?(s.labelInferred?s.labelKind+'(posicion)':s.labelKind):'sin-confirmar'),excludedUntouchable:excluded.length,duplicateNames:relevant.filter(p=>p.duplicateName).length,isolatedCash:relevant.filter(p=>p.isolatedCash).length,quality:quality.metrics},date};
 }
 export function detectHourAnchors(img,section){
   const hits=[];for(let x=section.left;x<=section.right;x++){const y0=section.path[x],bg=Math.max(mean(pixel(img,x,y0-25,2,1)),mean(pixel(img,x,y0+10,2,1)));let count=0;for(let dy=-19;dy<=-3;dy++){const y=Math.round(y0+dy),i=(y*img.width+x)*4,r=img.data[i],g=img.data[i+1],b=img.data[i+2];if((r+g+b)/3<bg-24&&Math.max(r,g,b)-Math.min(r,g,b)<35)count++;}hits.push(count>=1);}

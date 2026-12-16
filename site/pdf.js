@@ -14,7 +14,7 @@ export async function buildPDF(project,result,lib=globalThis.PDFLib){
     const names=b.members.flatMap(p=>wrap(`${p.name} (${p.box??'?'})`,nameWidth));
     if(!names.length)names.push('Sin cajeros confirmados');
     const unknown=b.uncertain.flatMap(name=>wrap(`REVISAR: ${name}`,nameWidth));
-    const rests=b.breaks.flatMap(r=>wrap(`${r.name} (${r.kind})`,restWidth,regular,8));
+    const rests=[...b.breaks,...(b.sp||[])].flatMap(r=>wrap(`${r.name} (${r.kind})`,restWidth,regular,8));
     return {b,names,unknown,rests,height:22+Math.max(names.length+unknown.length,rests.length+(rests.length?1:0) )*line+6};
   });
   let page,pageNo=0,top,y,col;

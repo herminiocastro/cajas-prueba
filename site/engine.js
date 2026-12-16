@@ -112,8 +112,22 @@ export function buildSchedule(people,boxes=DEFAULT_BOXES,firstId='',demand=null,
   let previous=new Map();const blocks=[],issues=[];
   for(let i=0;i<slots.length;i++){
     if(slots[i]<start||slots[i]>=end)continue;
-    const active=ranked.filter(p=>p.states[i]==='caja'),rest=ranked.filter(p=>p.states[i]==='descanso'),uncertain=ranked.filter(p=>p.states[i]==='duda');
     const applicable=adjustments.filter(a=>slots[i]>=a.start&&slots[i]<a.end);
+    // SP is the boss's handwritten note: that person loads the big floor
+    // palletising instead of a till in that slot. It cannot be read from
+    // the MOT, so it is a manual adjustment; the person stays visible as
+    // SP on the sheet instead of vanishing or occupying a till.
+    const spIds=new Set(applicable.filter(a=>a.kind==='sp').map(a=>a.personId));
+    const spPeople=ranked.filter(p=>spIds.has(p.id)&&['caja','otra'].includes(p.states[i]));
+    for(const p of ranked)if(spIds.has(p.id)&&p.states[i]==='descanso')issues.push({i,text:`${p.name} está de descanso a las ${clock(slots[i])} y también marcado SP.`});
+    // A single isolated grey cell can be a real one-slot cashier (a relief
+    // pair), so it stays assigned but is listed for review below until the
+    // user confirms that row; it never passes silently.
+    const active=ranked.filter(p=>p.states[i]==='caja'&&!spIds.has(p.id)),rest=ranked.filter(p=>p.states[i]==='descanso');
+    // Doubtful cells only matter next to till slots; a far-away doubt on a
+    // section row used to list people for review hours before their till.
+    const nearTillAt=(p,j)=>[j-2,j-1,j+1,j+2].some(k=>p.states[k]==='caja');
+    const uncertain=ranked.filter(p=>!spIds.has(p.id)&&((p.states[i]==='duda'&&nearTillAt(p,i))||(p.states[i]==='caja'&&p.isolatedCash&&!p.reviewed)));
     const assigned=new Map(),used=new Set();
     for(const p of active){if(p.box){const box=Number(p.box);if(used.has(box))issues.push({i,text:`Caja ${box} duplicada en ${clock(slots[i])}.`});else{assigned.set(p.id,box);used.add(box);}}}
     const pool=boxes.filter(b=>!used.has(b)).slice(0,active.length-assigned.size);
@@ -124,6 +138,7 @@ export function buildSchedule(people,boxes=DEFAULT_BOXES,firstId='',demand=null,
     // Keep continuity from the MOT assignment, so a temporary exception cannot leak past its end.
     previous=new Map(assigned);
     for(const a of applicable){
+      if(a.kind==='sp')continue;
       if(!assigned.has(a.personId)||(a.kind==='swap'&&!assigned.has(a.otherId))){issues.push({i,text:`Cambio sin cajero disponible a las ${clock(slots[i])}.`});continue;}
       if(a.kind==='relief'){const replacement=people.find(p=>p.id===a.otherId),index=active.findIndex(p=>p.id===a.personId);if(!replacement||replacement.states[i]!=='otra'||index<0){issues.push({i,text:`Relevo sin sustituto disponible a las ${clock(slots[i])}.`});continue;}const box=assigned.get(a.personId);assigned.delete(a.personId);assigned.set(replacement.id,box);active[index]=replacement;continue;}
       if(a.kind==='swap'){const old=assigned.get(a.personId);assigned.set(a.personId,assigned.get(a.otherId));assigned.set(a.otherId,old);continue;}
@@ -145,10 +160,10 @@ export function buildSchedule(people,boxes=DEFAULT_BOXES,firstId='',demand=null,
     // A break only belongs on the cashier list when the person is on a till
     // around it. Section staff who break in the morning and only help at
     // midday (or never) flooded the list with irrelevant descansos.
-    const nearTill=p=>[i-2,i-1,i+1,i+2].some(j=>p.states[j]==='caja');
-    const breaks=rest.filter(nearTill).map(p=>({id:p.id,name:p.name,kind:['HD','HM'].includes(p.breakKind)?p.breakKind:(slots[i]<900?'HD':'HM')}));
-    const signature=JSON.stringify([members,breaks,uncertain.map(p=>p.id)]),last=blocks.at(-1);
-    if(last&&last.signature===signature)last.end=slots[i]+STEP;else blocks.push({start:slots[i],end:slots[i]+STEP,members,breaks,uncertain:uncertain.map(p=>p.name),signature});
+    const breaks=rest.filter(p=>nearTillAt(p,i)).map(p=>({id:p.id,name:p.name,kind:['HD','HM'].includes(p.breakKind)?p.breakKind:(slots[i]<900?'HD':'HM')}));
+    const sp=spPeople.map(p=>({id:p.id,name:p.name,kind:'SP'}));
+    const signature=JSON.stringify([members,breaks,sp,uncertain.map(p=>p.id)]),last=blocks.at(-1);
+    if(last&&last.signature===signature)last.end=slots[i]+STEP;else blocks.push({start:slots[i],end:slots[i]+STEP,members,breaks,sp,uncertain:uncertain.map(p=>p.name),signature});
   }
   return {blocks,issues,start,end};
 }
@@ -158,7 +173,7 @@ export function validateProject(p){
   if(!Array.isArray(p.boxes)||!p.boxes.length||new Set(p.boxes).size!==p.boxes.length||p.boxes.some(b=>!Number.isInteger(b)||b<1||b>99))throw new Error('Revisa los números de caja del archivo.');
   if(p.shift!==undefined&&!Object.hasOwn(SHIFT_PRESETS,p.shift))throw new Error('Turno no válido.');
   if((p.shiftStart!==undefined||p.shiftEnd!==undefined)&&(!Number.isInteger(p.shiftStart)||!Number.isInteger(p.shiftEnd)||p.shiftStart<OPEN||p.shiftEnd>CLOSE||p.shiftEnd<=p.shiftStart||p.shiftStart%STEP||p.shiftEnd%STEP))throw new Error('Horas del turno no válidas.');
-  if(p.adjustments!==undefined&&(!Array.isArray(p.adjustments)||p.adjustments.length>100||p.adjustments.some(a=>!['first','box','swap','relief'].includes(a.kind)||!ids.has(a.personId)||!Number.isInteger(a.start)||!Number.isInteger(a.end)||a.start<OPEN||a.end>CLOSE||a.start>=a.end||a.start%STEP||a.end%STEP||(a.kind==='box'&&(!Number.isInteger(a.box)||a.box<1||a.box>99))||(['swap','relief'].includes(a.kind)&&(!ids.has(a.otherId)||a.otherId===a.personId)))))throw new Error('Cambios puntuales no válidos.');
+  if(p.adjustments!==undefined&&(!Array.isArray(p.adjustments)||p.adjustments.length>100||p.adjustments.some(a=>!['first','box','swap','relief','sp'].includes(a.kind)||!ids.has(a.personId)||!Number.isInteger(a.start)||!Number.isInteger(a.end)||a.start<OPEN||a.end>CLOSE||a.start>=a.end||a.start%STEP||a.end%STEP||(a.kind==='box'&&(!Number.isInteger(a.box)||a.box<1||a.box>99))||(['swap','relief'].includes(a.kind)&&(!ids.has(a.otherId)||a.otherId===a.personId)))))throw new Error('Cambios puntuales no válidos.');
   if(p.store!==undefined&&(typeof p.store!=='string'||p.store.length>100))throw new Error('El nombre de tienda no es válido.');
   if(p.date!==undefined&&(typeof p.date!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(p.date)))throw new Error('La fecha no es válida.');
   if(p.demand&&(!Array.isArray(p.demand)||p.demand.length!==slots.length||p.demand.some(v=>v!==null&&(!Number.isInteger(v)||v<0||v>40))))throw new Error('La necesidad del MOT no es válida.');return p;

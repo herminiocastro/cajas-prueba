@@ -27,7 +27,7 @@ test('detect duplicate fixed boxes and demand mismatches instead of inventing st
  const a=person('A',[0]),b=person('B',[0]);a.box=10;b.box=10;const demand=slots.map(()=>null);demand[0]=3;
  const r=buildSchedule([a,b],undefined,'',demand);assert.ok(r.issues.some(x=>x.text.includes('duplicada')));assert.ok(r.issues.some(x=>x.text.includes('3 indicados')));assert.equal(r.blocks[0].members.length,2);
 });
-test('uncertain image cells are not silently treated as cashier assignments',()=>{const a=person('A');a.states[0]='duda';const r=buildSchedule([a]);assert.equal(r.blocks[0].members.length,0);assert.deepEqual(r.blocks[0].uncertain,['Persona A']);assert.equal(r.issues.length,1);});
+test('uncertain image cells are not silently treated as cashier assignments',()=>{const a=person('A',[1]);a.states[0]='duda';const r=buildSchedule([a]);assert.equal(r.blocks[0].members.length,0);assert.deepEqual(r.blocks[0].uncertain,['Persona A']);assert.equal(r.issues.length,1);});
 test('white paper, grey blocks and coloured work have distinct states',()=>{assert.equal(classify({l:230,c:4}),'fuera');assert.equal(classify({l:110,c:10}),'caja');assert.equal(classify({l:140,c:65}),'otra');assert.equal(classify({l:201,c:15}),'duda');});
 test('reject malformed imports and bad slot counts',()=>{assert.throws(()=>validateProject({schema:1,people:[{name:'x',states:[]}],boxes:[10]}));assert.throws(()=>validateProject({schema:1,people:[],boxes:[-2]}));assert.doesNotThrow(()=>validateProject({schema:1,people:[person('A')],boxes:[10,19,14]}));});
 
@@ -99,13 +99,13 @@ test('duplicate names with overlapping cash are flagged, never merged',()=>{
 });
 test('demand mismatch points at doubtful rows without adding or removing anyone',()=>{
   const a=person('A',[0]);a.name='Alicia Perez';
-  const b=person('B',[0]);b.name='Nombre pendiente 2';b.nameUncertain=true;b.isolatedCash=true;
+  const b=person('B',[0]);b.name='Nombre pendiente 2';b.nameUncertain=true;
   const demand=slots.map(()=>null);demand[0]=1;
   const r=buildSchedule([a,b],undefined,'',demand);
   assert.equal(r.blocks[0].members.length,2);
   assert.ok(r.issues.some(i=>i.text.includes('Revisa primero: Nombre pendiente 2')));
   const missing=slots.map(()=>null);missing[0]=3;
-  const doubt=person('C');doubt.states[0]='duda';
+  const doubt=person('C',[1]);doubt.states[0]='duda';
   const r2=buildSchedule([a,doubt],undefined,'',missing);
   assert.equal(r2.blocks[0].members.length,1);
   assert.ok(r2.issues.some(i=>i.text.includes('casillas por leer')));
@@ -119,4 +119,26 @@ test('breaks far from any till slot stay off the cashier list',()=>{
 });
 test('default box order follows the evidenced store order',()=>{
  assert.deepEqual(DEFAULT_BOXES.slice(0,8),[10,19,13,14,18,12,15,17]);
+});
+
+test('SP adjustment removes the till, stays visible, and expires',()=>{
+  const a=person('A',[0,1,2]),b=person('B',[0,1,2]),c=person('C',[0,1,2]);
+  const r=buildSchedule([a,b,c],undefined,'',null,{start:540,end:630,adjustments:[{kind:'sp',personId:'A',start:540,end:570}]});
+  assert.deepEqual(r.blocks[0].members.map(p=>p.id),['B','C']);
+  assert.deepEqual(r.blocks[0].sp.map(p=>p.id),['A']);
+  assert.equal(r.blocks[0].sp[0].kind,'SP');
+  assert.deepEqual(r.blocks[1].members.map(p=>p.id),['A','B','C']);
+  assert.equal(r.blocks[1].sp.length,0);
+  assert.doesNotThrow(()=>validateProject({schema:1,people:[a,b],boxes:[10,19],adjustments:[{kind:'sp',personId:'A',start:540,end:570}]}));
+});
+test('far-away doubtful cells stay off the list and isolated cash is flagged for review',()=>{
+  const a=person('A',[0,1,2]),section=person('B',[10,11]);section.states[0]='duda';
+  const isolated=person('C',[0]);isolated.isolatedCash=true;isolated.reviewed=false;
+  const r=buildSchedule([a,section,isolated],undefined,'',null,{start:540,end:600});
+  assert.deepEqual(r.blocks[0].members.map(p=>p.id),['A','C']);
+  assert.deepEqual(r.blocks[0].uncertain,['Persona C']);
+  isolated.reviewed=true;
+  const confirmed=buildSchedule([a,isolated],undefined,'',null,{start:540,end:570});
+  assert.deepEqual(confirmed.blocks[0].members.map(p=>p.id),['A','C']);
+  assert.deepEqual(confirmed.blocks[0].uncertain,[]);
 });
