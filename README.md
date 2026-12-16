@@ -126,3 +126,5 @@ Se mantienen el motor de asignación y el formato PDF. La comparación con una h
 - Nombres repetidos dentro de una cara o entre caras, y filas con una sola casilla de caja, se marcan para revisión sin fusionar ni retirar a nadie. La necesidad MOT, si se introduce, señala primero las filas dudosas.
 - Captura guiada: avisos si la foto parece oscura, con brillos, sombras fuertes, borrosa, con poco contraste o en blanco y negro. Se acepta foto o escaneo en color como imagen; el PDF todavía no se puede leer (exportar el escaneo como JPG/PNG en color). El escáner puede lavar los colores: el gris de caja manda y conviene comparar foto y escaneo del mismo MOT.
 - El formato de la hoja no cambia y no se añaden apoyos.
+
+Lector v13: recorte de nombres corregido.
