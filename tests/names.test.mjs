@@ -72,3 +72,26 @@ test('a black-and-white scan is flagged because cashier grey needs colour',()=>{
   for(let y=0;y<height;y++)for(let x=0;x<width;x++){const i=(y*width+x)*4,v=(x+y)%15<7?235:95;data[i]=data[i+1]=data[i+2]=v;data[i+3]=255;}
   assert.ok(assessPhotoQuality({width,height,data}).warnings.some(w=>w.includes('blanco y negro')));
 });
+
+import {readerCanvasSize,READER_TARGET_WIDTH} from '../site/mot-reader.js';
+import {renumberPendingNames} from '../site/engine.js';
+test('a name whose first letter was misread lower-case stays pending',()=>{
+  assert.equal(plausibleName('Rafael Ejemplo'),true);
+  assert.equal(plausibleName('tafael Ejemplo'),false);
+  assert.equal(plausibleName('Rafael ejemplo'),false);
+  assert.equal(plausibleName('Ana de la Torre'),true);
+  const doubtful=resolveReadName({name:'tafael Ejemplo',uncertain:false},0,true);
+  assert.equal(doubtful.name,'Nombre pendiente 1');
+  assert.equal(doubtful.nameUncertain,true);
+});
+test('uploads are normalised to the width the reader is validated at',()=>{
+  assert.deepEqual(readerCanvasSize(4284,5712),{landscape:false,width:READER_TARGET_WIDTH,height:1608});
+  assert.deepEqual(readerCanvasSize(5712,4284),{landscape:true,width:READER_TARGET_WIDTH,height:1608});
+  assert.deepEqual(readerCanvasSize(1206,1608),{landscape:false,width:1206,height:1608});
+  assert.deepEqual(readerCanvasSize(900,1200),{landscape:false,width:900,height:1200});
+});
+test('pending labels are unique across the two faces',()=>{
+  const people=[{name:'Nombre pendiente 2'},{name:'Alicia Perez'},{name:'Nombre pendiente 2'},{name:'Nombre pendiente 18'}];
+  renumberPendingNames(people);
+  assert.deepEqual(people.map(p=>p.name),['Nombre pendiente 1','Alicia Perez','Nombre pendiente 2','Nombre pendiente 3']);
+});

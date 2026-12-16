@@ -1,4 +1,5 @@
 import {clock} from './engine.js';
+import {READER_VERSION} from './mot-reader.js';
 function safe(s){return String(s??'').replace(/[^\u0020-\u00ff\u20ac]/g,' ').replace(/\s+/g,' ').trim();}
 export async function buildPDF(project,result,lib=globalThis.PDFLib){
   if(!lib)throw new Error('No se ha cargado el generador PDF. Recarga la aplicación.');
@@ -43,6 +44,6 @@ export async function buildPDF(project,result,lib=globalThis.PDFLib){
     if(item.rests.length){page.drawText('Descansos',{x:x+restX,y:y-23,size:8,font:bold,color:muted});item.rests.forEach((name,i)=>page.drawText(name,{x:x+restX,y:y-23-(i+1)*line,size:8,font:regular,color:muted}));}
     y-=item.height;
   }
-  const count=doc.getPageCount();for(const [i,p]of doc.getPages().entries())p.drawText(`${clock(result.start??540)} - ${clock(result.end??1290)}  |  ${i+1} / ${count}`,{x:margin,y:15,size:7,font:regular,color:muted});
+  const count=doc.getPageCount();for(const [i,p]of doc.getPages().entries()){p.drawText(`${clock(result.start??540)} - ${clock(result.end??1290)}  |  ${i+1} / ${count}`,{x:margin,y:15,size:7,font:regular,color:muted});const tag=`Cajas prueba - lector v${READER_VERSION}`;p.drawText(tag,{x:width-margin-regular.widthOfTextAtSize(tag,7),y:15,size:7,font:regular,color:muted});}
   return doc.save();
 }

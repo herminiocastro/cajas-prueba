@@ -1,6 +1,17 @@
 // Geometry is measured from the photographed MOT, never from employee names or a saved rota.
 import {slots,cleanName,clock} from './engine.js';
-export const READER_VERSION=8;
+export const READER_VERSION=9;
+// The reader geometry (row bands, hour anchors, name patches) is tuned and
+// validated around 1206px wide. A phone photo downscaled only to 1800px
+// reads differently from the same photo at 1206px, so the app normalises
+// every upload to this width before reading.
+export const READER_TARGET_WIDTH=1206;
+export function readerCanvasSize(width,height){
+  const landscape=width>height*1.15;
+  const orientedWidth=landscape?height:width,orientedHeight=landscape?width:height;
+  const ratio=Math.min(1,READER_TARGET_WIDTH/orientedWidth);
+  return {landscape,width:Math.max(1,Math.round(orientedWidth*ratio)),height:Math.max(1,Math.round(orientedHeight*ratio))};
+}
 const median=a=>{if(!a.length)return 0;const b=[...a].sort((x,y)=>x-y);return b[Math.floor(b.length/2)];};
 function integral(values,w,h){const out=new Uint32Array((w+1)*(h+1));for(let y=0;y<h;y++){let sum=0;for(let x=0;x<w;x++){sum+=values[y*w+x];out[(y+1)*(w+1)+x+1]=out[y*(w+1)+x+1]+sum;}}return out;}
 function area(sum,w,h,x,y,rx,ry){const l=Math.max(0,x-rx),r=Math.min(w,x+rx+1),t=Math.max(0,y-ry),b=Math.min(h,y+ry+1),s=w+1;return {sum:sum[b*s+r]-sum[t*s+r]-sum[b*s+l]+sum[t*s+l],n:(r-l)*(b-t)};}
@@ -75,7 +86,11 @@ export function plausibleName(text){const name=employeeName(text),words=name.spl
 // OCR can invent letter soup that still looks like two words. Reject words
 // without a vowel, with impossible consonant runs or tripled letters; the
 // row is kept for review instead of presenting an invented person.
-return words.every(w=>w.length<3||/[aeiouáéíóúü]/i.test(w))&&!/(.)\1\1/i.test(name)&&!/[bcdfghjklmnñpqrstvwxyz]{5,}/i.test(name.normalize('NFD').replace(/\p{M}/gu,''));}
+// Printed names are Title Case. A word starting lower-case means the first
+// letter was misread (e.g. R read as t), so the whole reading is doubtful
+// and must stay pending instead of being presented as a real person.
+const capitalised=words.filter(w=>w.length>=3).every(w=>/^\p{Lu}/u.test(w)||/^(de|del|la|las|los)$/i.test(w));
+return capitalised&&words.every(w=>w.length<3||/[aeiouáéíóúü]/i.test(w))&&!/(.)\1\1/i.test(name)&&!/[bcdfghjklmnñpqrstvwxyz]{5,}/i.test(name.normalize('NFD').replace(/\p{M}/gu,''));}
 export function resolveReadName(reading,index,alignmentReliable=true){
   const suggestion=plausibleName(reading?.name||'')?employeeName(reading.name):'';
   const uncertain=!suggestion||reading.uncertain||!alignmentReliable;

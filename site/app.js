@@ -1,7 +1,7 @@
 import {buildPDF} from './pdf.js';
 import {rememberName,confirmedName} from './name-memory.js';
-import {readMotPhoto,timeX,namePatch,READER_VERSION,nearDuplicateMot,assessPhotoQuality} from './mot-reader.js';
-import {OPEN,CLOSE,STEP,slots,clock,STATES,LABELS,extractRows,gridAt,classify,sampleCell,totalMinutes,buildSchedule,validateProject,DEFAULT_BOXES,upgradeProject,halfHourBlocks,SHIFT_PRESETS,shiftRange,rankPeople,personRanges,minute,duplicateNameGroups} from './engine.js';
+import {readMotPhoto,timeX,namePatch,READER_VERSION,nearDuplicateMot,assessPhotoQuality,readerCanvasSize} from './mot-reader.js';
+import {OPEN,CLOSE,STEP,slots,clock,STATES,LABELS,extractRows,gridAt,classify,sampleCell,totalMinutes,buildSchedule,validateProject,DEFAULT_BOXES,upgradeProject,halfHourBlocks,SHIFT_PRESETS,shiftRange,rankPeople,personRanges,minute,duplicateNameGroups,renumberPendingNames} from './engine.js';
 const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let photos={},selected=null,worker=null,calClicks=null,busy=false,result=null;
 const photoLoads={front:0,back:0};
@@ -50,11 +50,19 @@ for(const key of ['front','back']){
       if(file.size>30*1024*1024)throw new Error('La foto supera 30 MB. Elige una copia de menor tamaño.');
       url=URL.createObjectURL(file);const image=new Image();image.src=url;await image.decode();
       if(load!==photoLoads[key]||busy)return;
-      const canvas=document.createElement('canvas'),landscape=image.width>image.height*1.15,ratio=Math.min(1,1800/(landscape?image.height:image.width));
-      canvas.width=Math.round((landscape?image.height:image.width)*ratio);
-      canvas.height=Math.round((landscape?image.width:image.height)*ratio);
-      const ctx=canvas.getContext('2d',{willReadFrequently:true});
-      if(landscape){ctx.translate(canvas.width,0);ctx.rotate(Math.PI/2);ctx.drawImage(image,0,0,canvas.height,canvas.width);}else ctx.drawImage(image,0,0,canvas.width,canvas.height);
+      const size=readerCanvasSize(image.width,image.height);
+      const canvas=document.createElement('canvas');canvas.width=size.width;canvas.height=size.height;
+      const ctx=canvas.getContext('2d',{willReadFrequently:true});ctx.imageSmoothingEnabled=true;ctx.imageSmoothingQuality='high';
+      // Stepwise halving keeps thin scale lines and name strokes that a
+      // single low-quality Safari downscale from a full-size phone photo
+      // would alias away before the reader ever sees them.
+      let source=image,sourceWidth=image.width,sourceHeight=image.height;
+      while(sourceWidth>size.width*2||sourceHeight>size.height*2){
+        const half=document.createElement('canvas');half.width=Math.max(size.width,Math.round(sourceWidth/2));half.height=Math.max(size.height,Math.round(sourceHeight/2));
+        const halfCtx=half.getContext('2d');halfCtx.imageSmoothingEnabled=true;halfCtx.imageSmoothingQuality='high';halfCtx.drawImage(source,0,0,half.width,half.height);
+        source=half;sourceWidth=half.width;sourceHeight=half.height;
+      }
+      if(size.landscape){ctx.translate(canvas.width,0);ctx.rotate(Math.PI/2);ctx.drawImage(source,0,0,canvas.height,canvas.width);}else ctx.drawImage(source,0,0,canvas.width,canvas.height);
       const quality=assessPhotoQuality(ctx.getImageData(0,0,canvas.width,canvas.height));
       photos[key]={id:key,canvas,qualityWarnings:quality.warnings};
       previewPhoto(key);
@@ -93,6 +101,7 @@ async function analyze(){if(busy||!photos.front||!photos.back)return;
       people.push(...reading.people);reports.push(reading.diagnostics);readerWarnings.push(...reading.warnings);
       analyzed[key]=p;if(reading.date)date=reading.date;
     }
+    renumberPendingNames(people);
     if(reports.some(r=>r.detectedCashiers===0))readerWarnings.push('Una de las caras no ha dado ningún cajero. Probablemente la foto está recortada o no se ve la hoja completa: repítela antes de fiarte de la lista.');
     for(const group of duplicateNameGroups(people)){for(const person of group)person.duplicateName=true;readerWarnings.push('Hay un nombre repetido entre las dos caras con caja a la misma hora. Comprueba si es la misma persona leída dos veces.');}
     if(!people.length)throw new Error('No se han podido detectar filas con suficiente claridad. Prueba fotos más nítidas o abre el ejemplo y añade los datos para ensayar el organizador.');
@@ -229,6 +238,14 @@ $('changeForm').onsubmit=e=>{e.preventDefault();const r=shiftRange(project),kind
 };
 syncShift();
 try{const saved=localStorage.getItem('cajas-prueba-v1');if(saved){project=upgradeProject(JSON.parse(saved));syncForm();if(project.people.length){selected=project.people[0].id;step(2);toast('Sesión recuperada. Vuelve a cargar las fotos si necesitas contrastarlas.');}}}catch{localStorage.removeItem('cajas-prueba-v1');}
-if('serviceWorker'in navigator&&location.protocol==='https:')navigator.serviceWorker.register('./sw.js').catch(()=>{});
+const readerBadge=$('readerVersion');if(readerBadge)readerBadge.textContent=`Lector v${READER_VERSION}`;
+if('serviceWorker'in navigator&&location.protocol==='https:'){
+  // Cache-first serving means an already-open page keeps the old reader
+  // after an update. Reload once when the new worker takes control so the
+  // version on screen is the version that reads the photos.
+  let reloading=false;const hadController=Boolean(navigator.serviceWorker.controller);
+  navigator.serviceWorker.addEventListener('controllerchange',()=>{if(hadController&&!reloading){reloading=true;location.reload();}});
+  navigator.serviceWorker.register('./sw.js').catch(()=>{});
+}
 
 $('downloadPDF').onclick=async()=>{try{if(!result)return;const bytes=await buildPDF(project,result);download(`Lista_cajas_${project.shift||'dia'}_${project.date||'sin-fecha'}.pdf`,bytes,'application/pdf');toast('PDF generado. Puedes guardarlo o compartirlo.');}catch(e){toast(e.message);}};

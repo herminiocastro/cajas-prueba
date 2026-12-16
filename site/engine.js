@@ -81,6 +81,14 @@ export const SHIFT_PRESETS={morning:{label:'Mañana',start:540,end:870},afternoo
 export function shiftRange(project){const preset=SHIFT_PRESETS[project.shift]||SHIFT_PRESETS.day;return {label:preset.label,start:project.shiftStart??preset.start,end:project.shiftEnd??preset.end};}
 export function totalMinutes(p,start=OPEN,end=CLOSE){return p.states.reduce((n,s,i)=>n+(s==='caja'&&slots[i]>=start&&slots[i]<end?STEP:0),0);}
 export function rankPeople(people,firstId='',start=OPEN,end=CLOSE){return [...people].sort((a,b)=>(a.id===firstId?-1:b.id===firstId?1:0)||(a.priority||0)-(b.priority||0)||totalMinutes(b,start,end)-totalMinutes(a,start,end)||a.name.localeCompare(b.name,'es'));}
+// Pending labels are numbered per face by the reader, so the same
+// "Nombre pendiente 2" can appear twice in one slot from the two faces.
+// Renumber once both faces are combined so every label is unique.
+export function renumberPendingNames(people){
+  let next=0;
+  for(const person of people)if(/^Nombre pendiente \d+$/.test(person.name))person.name=`Nombre pendiente ${++next}`;
+  return people;
+}
 export function duplicateNameGroups(people){
   const key=name=>String(name||'').normalize('NFD').replace(/\p{M}/gu,'').toLocaleLowerCase('es').replace(/[^a-z]/g,'');
   const groups=new Map();
