@@ -20,7 +20,7 @@ test('cashiers return to priority boxes after the morning shift ends',()=>{
  const morning=person('M',[0,1]),afternoonA=person('T1',[1,2,3,4]),afternoonB=person('T2',[1,2,3,4]);
  const r=buildSchedule([morning,afternoonA,afternoonB],undefined,'M');
  const overlap=r.blocks.find(b=>b.start===570),after=r.blocks.find(b=>b.start===600);
- assert.deepEqual(overlap.members.map(p=>p.box),[10,19,14]);
+ assert.deepEqual(overlap.members.map(p=>p.box),[10,19,13]);
  assert.deepEqual(after.members.map(p=>p.box),[10,19]);
 });
 test('detect duplicate fixed boxes and demand mismatches instead of inventing staff',()=>{
@@ -37,7 +37,8 @@ test('upgrades current default boxes to 10 and 19, preserves older days and cust
  assert.deepEqual(upgradeProject(p).boxes,DEFAULT_BOXES);
  assert.deepEqual(upgradeProject({...p,date:'2026-10-13'}).boxes,legacy);
  assert.deepEqual(upgradeProject({...p,boxes:[10,18,15]}).boxes,[10,18,15]);
- assert.deepEqual(upgradeProject({...p,rulesVersion:2}).boxes,legacy);
+ assert.deepEqual(upgradeProject({...p,rulesVersion:3}).boxes,legacy);
+ assert.deepEqual(upgradeProject({...p,boxes:[10,19,14,11,12,13,15,16,17,18]}).boxes,DEFAULT_BOXES);
 });
 
 test('shift ranking counts only cashier time within chosen hours and clips output',()=>{
@@ -108,4 +109,14 @@ test('demand mismatch points at doubtful rows without adding or removing anyone'
   const r2=buildSchedule([a,doubt],undefined,'',missing);
   assert.equal(r2.blocks[0].members.length,1);
   assert.ok(r2.issues.some(i=>i.text.includes('casillas por leer')));
+});
+
+test('breaks far from any till slot stay off the cashier list',()=>{
+ const cashier=person('A',[0,2],[1]),section=person('B',[10,11],[1]);
+ const r=buildSchedule([cashier,section],undefined,'',null,{start:540,end:660});
+ const rest=r.blocks.find(b=>b.start===570);
+ assert.deepEqual(rest.breaks.map(p=>p.id),['A']);
+});
+test('default box order follows the evidenced store order',()=>{
+ assert.deepEqual(DEFAULT_BOXES.slice(0,8),[10,19,13,14,18,12,15,17]);
 });

@@ -1,5 +1,7 @@
 export const OPEN=9*60, CLOSE=21*60+30, STEP=30;
-export const DEFAULT_BOXES=[10,19,14,11,12,13,15,16,17,18];
+// Order evidenced by the boss's handwritten list of 2026-12-16: extremes
+// 10 and 19 first, then 13, 14, 18, 12, 15, 17. Editable per day in the app.
+export const DEFAULT_BOXES=[10,19,13,14,18,12,15,17,11,16];
 export const STATES=['fuera','otra','caja','descanso','duda'];
 export const LABELS={fuera:'Sin asignación',otra:'Otra tarea',caja:'Caja',descanso:'Descanso',duda:'Revisar'};
 export const slots=Array.from({length:(CLOSE-OPEN)/STEP},(_,i)=>OPEN+i*STEP);
@@ -140,7 +142,11 @@ export function buildSchedule(people,boxes=DEFAULT_BOXES,firstId='',demand=null,
     const duplicateActive=duplicateNameGroups(active);
     for(const group of duplicateActive)issues.push({i,text:`Nombre repetido a las ${clock(slots[i])}: ${group[0].name}. Comprueba si es la misma persona leída dos veces.`});
     const members=active.map(p=>({id:p.id,name:p.name,box:assigned.get(p.id)??null}));
-    const breaks=rest.map(p=>({id:p.id,name:p.name,kind:['HD','HM'].includes(p.breakKind)?p.breakKind:(slots[i]<900?'HD':'HM')}));
+    // A break only belongs on the cashier list when the person is on a till
+    // around it. Section staff who break in the morning and only help at
+    // midday (or never) flooded the list with irrelevant descansos.
+    const nearTill=p=>[i-2,i-1,i+1,i+2].some(j=>p.states[j]==='caja');
+    const breaks=rest.filter(nearTill).map(p=>({id:p.id,name:p.name,kind:['HD','HM'].includes(p.breakKind)?p.breakKind:(slots[i]<900?'HD':'HM')}));
     const signature=JSON.stringify([members,breaks,uncertain.map(p=>p.id)]),last=blocks.at(-1);
     if(last&&last.signature===signature)last.end=slots[i]+STEP;else blocks.push({start:slots[i],end:slots[i]+STEP,members,breaks,uncertain:uncertain.map(p=>p.name),signature});
   }
@@ -159,7 +165,7 @@ export function validateProject(p){
 }
 export function upgradeProject(p){
   validateProject(p);
-  const legacy='10,18,14,11,12,13,15,16,17';
-  if(p.rulesVersion!==2&&p.date>='2026-10-16'&&p.boxes.join(',')===legacy)return {...p,boxes:[...DEFAULT_BOXES],rulesVersion:2};
-  return {...p,rulesVersion:2};
+  const legacy=['10,18,14,11,12,13,15,16,17','10,19,14,11,12,13,15,16,17,18'];
+  if(p.rulesVersion!==3&&p.date>='2026-10-16'&&legacy.includes(p.boxes.join(',')))return {...p,boxes:[...DEFAULT_BOXES],rulesVersion:3};
+  return {...p,rulesVersion:3};
 }

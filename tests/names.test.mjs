@@ -4,7 +4,7 @@ import {chooseNameReadings,refineNameReadings,employeeName} from '../site/mot-re
 import {rememberName,confirmedName} from '../site/name-memory.js';
 
 test('independent name readings favor agreement and flag conflicting letters',()=>{
-  const result=chooseNameReadings([{name:'Alicia Perez',confidence:80},{name:'Alicia Pérez',confidence:82},{name:'Alicia Pere',confidence:95}]);
+  const result=chooseNameReadings([{name:'Alicia Perez',confidence:80},{name:'Alicia Pérez',confidence:82},{name:'Lucia Perez',confidence:95}]);
   assert.equal(result.name,'Alicia Pérez');assert.equal(result.uncertain,true);
   assert.equal(chooseNameReadings([{name:'Alicia Perez',confidence:80},{name:'Alicia Pérez',confidence:82}]).uncertain,false);
   assert.equal(chooseNameReadings([{name:'Alicia Perez',confidence:99}]).uncertain,true);
@@ -94,4 +94,23 @@ test('pending labels are unique across the two faces',()=>{
   const people=[{name:'Nombre pendiente 2'},{name:'Alicia Perez'},{name:'Nombre pendiente 2'},{name:'Nombre pendiente 18'}];
   renumberPendingNames(people);
   assert.deepEqual(people.map(p=>p.name),['Nombre pendiente 1','Alicia Perez','Nombre pendiente 2','Nombre pendiente 3']);
+});
+
+test('stray edge letters from the row patch do not become part of the name',()=>{
+  assert.equal(employeeName('Y Alicia Perez A QA'),'Alicia Perez');
+  assert.equal(employeeName('i Alicia Perez'),'Alicia Perez');
+  assert.equal(employeeName('Alicia Perez B'),'Alicia Perez');
+  assert.equal(employeeName('Ana Gil'),'Ana Gil');
+});
+test('near-identical crop readings agree; a different name conflicts',()=>{
+  const near=chooseNameReadings([{name:'Alicia Perez',confidence:86},{name:'Alicia Pérez',confidence:84},{name:'Alicia Pere',confidence:70}]);
+  assert.equal(near.uncertain,false);
+  const conflict=chooseNameReadings([{name:'Alicia Perez',confidence:86},{name:'Alicia Perez',confidence:84},{name:'Lucia Ejemplo',confidence:90}]);
+  assert.equal(conflict.uncertain,true);
+});
+test('a misread uncommon first name stays pending instead of becoming a person',()=>{
+  const r=chooseNameReadings([{name:'Noermu Ejemplo',confidence:73},{name:'Noermu Ejemplo',confidence:71}]);
+  assert.equal(r.uncertain,true);
+  const ok=chooseNameReadings([{name:'Noemi Ejemplo',confidence:73},{name:'Noemi Ejemplo',confidence:71}]);
+  assert.equal(ok.uncertain,false);
 });
