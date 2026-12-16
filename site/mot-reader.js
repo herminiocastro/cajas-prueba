@@ -1,16 +1,33 @@
 // Geometry is measured from the photographed MOT, never from employee names or a saved rota.
 import {slots,cleanName,clock} from './engine.js';
-export const READER_VERSION=11;
+export const READER_VERSION=12;
 // The reader geometry (row bands, hour anchors, name patches) is tuned and
 // validated around 1206px wide. A phone photo downscaled only to 1800px
 // reads differently from the same photo at 1206px, so the app normalises
 // every upload to this width before reading.
 export const READER_TARGET_WIDTH=1206;
+const finite=(value,fallback=0)=>Number.isFinite(Number(value))?Number(value):fallback;
+const clamp=(value,min,max)=>Math.min(max,Math.max(min,finite(value,min)));
+const positiveInt=(value,fallback=1)=>Math.max(1,Math.round(finite(value,fallback))||1);
+// Every crop that reaches a canvas or a typed array goes through here.
+// OCR hint boxes and detected circles come from the photo, so on a gallery
+// photo with different margins a hint can start to the right of its circle;
+// subtracting those coordinates used to produce a negative patch width and
+// crash the whole reading ("length cannot be negative" on iOS).
+export function safeCropRect(img,x,y,width,height){
+  const imageWidth=positiveInt(img?.width),imageHeight=positiveInt(img?.height);
+  const left=clamp(Math.round(finite(x)),0,imageWidth-1),top=clamp(Math.round(finite(y)),0,imageHeight-1);
+  return {x:left,y:top,width:clamp(Math.round(finite(width,1)),1,imageWidth-left),height:clamp(Math.round(finite(height,1)),1,imageHeight-top)};
+}
 export function readerCanvasSize(width,height){
+  width=finite(width);height=finite(height);
+  if(width<=0||height<=0)return {landscape:false,width:1,height:1};
   const landscape=width>height*1.15;
   const orientedWidth=landscape?height:width,orientedHeight=landscape?width:height;
-  const ratio=Math.min(1,READER_TARGET_WIDTH/orientedWidth);
-  return {landscape,width:Math.max(1,Math.round(orientedWidth*ratio)),height:Math.max(1,Math.round(orientedHeight*ratio))};
+  // Cap the long side too: an extreme panorama/portrait must not allocate
+  // an unbounded canvas before the reader can reject it gracefully.
+  const ratio=Math.min(1,READER_TARGET_WIDTH/orientedWidth,2600/orientedHeight);
+  return {landscape,width:positiveInt(orientedWidth*ratio),height:positiveInt(orientedHeight*ratio)};
 }
 const median=a=>{if(!a.length)return 0;const b=[...a].sort((x,y)=>x-y);return b[Math.floor(b.length/2)];};
 function integral(values,w,h){const out=new Uint32Array((w+1)*(h+1));for(let y=0;y<h;y++){let sum=0;for(let x=0;x<w;x++){sum+=values[y*w+x];out[(y+1)*(w+1)+x+1]=out[y*(w+1)+x+1]+sum;}}return out;}
@@ -23,7 +40,9 @@ function background(img,x,y){const a=pixel(img,x,y-12),b=pixel(img,x,y+12);retur
 function mean(a){return (a[0]+a[1]+a[2])/3;}
 function isInk(p,bg){return mean(p)<mean(bg)*.85||(Math.max(...p)-Math.min(...p)>22&&mean(p)<mean(bg)*.97);}
 export function detectLayout(img){
-  const {width:w,height:h,data}=img,mask=new Uint8Array(w*h),gray=new Uint8Array(w*h);
+  const w=positiveInt(img?.width),h=positiveInt(img?.height),data=img?.data;
+  if(!data||data.length<w*h*4)throw new Error('No se ha podido leer la imagen. Prueba otra foto de la hoja completa.');
+  const mask=new Uint8Array(w*h),gray=new Uint8Array(w*h);
   for(let y=0;y<h;y++)for(let x=0;x<w;x++){const i=y*w+x,p=i*4,r=data[p],g=data[p+1],b=data[p+2];gray[i]=(r+g+b)/3;if(x>w*.18&&x<w*.97&&y>h*.05&&palette(r,g,b)&&gray[i]<245)mask[i]=1;}
   img.gray=gray;
   // The clock scale is a thin coloured line; employee cells are much taller.
@@ -245,24 +264,58 @@ export function sampleMotRow(img,section,row,amWords=[]){
   return {states,evidence};
 }
 export function namePatch(img,circle,alignment,dy=0,binary=false,leftHint=null,contrast=2.2,height=24){
-  const left=Math.round(leftHint??img.width*.055),right=Math.round(circle.x-img.width*.01),width=right-left,cx=(left+right)/2,cy=alignment.a*circle.y+alignment.b+dy,gray=img.gray||new Float64Array(img.width*img.height);
-  if(!img.gray){for(let p=0;p<gray.length;p++)gray[p]=(img.data[p*4]+img.data[p*4+1]+img.data[p*4+2])/3;img.gray=gray;}
+  const imageWidth=positiveInt(img?.width),imageHeight=positiveInt(img?.height);
+  height=clamp(Math.round(finite(height,24)),1,64);contrast=clamp(contrast,-10,10);
+  const circleX=clamp(circle?.x,imageWidth*.21,0,imageWidth),circleY=clamp(circle?.y,0,0,imageHeight);
+  const alignA=clamp(alignment?.a,1,.5,1.5),alignB=clamp(alignment?.b,0,-imageHeight,imageHeight);
+  let right=clamp(Math.round(circleX-imageWidth*.01),1,imageWidth);
+  let left=Math.round(finite(leftHint,imageWidth*.055));
+  // A hint line can start at or beyond the hours circle when the sheet is
+  // shifted by gallery margins. That hint is unusable as a left edge, so
+  // fall back to the normal name column instead of a negative width.
+  if(left>right-8)left=Math.round(imageWidth*.055);
+  left=clamp(left,0,right-1);
+  if(right-left<8)left=Math.max(0,right-8);
+  const width=Math.max(1,right-left),cx=(left+right)/2,cy=clamp(alignA*circleY+alignB+finite(dy),0,imageHeight);
+  let gray=img?.gray;
+  if(!gray||gray.length!==imageWidth*imageHeight){gray=new Float64Array(imageWidth*imageHeight);for(let p=0;p<gray.length;p++)gray[p]=img?.data?((img.data[p*4]||0)+(img.data[p*4+1]||0)+(img.data[p*4+2]||0))/3:255;if(img)img.gray=gray;}
+  const at=(x,y)=>gray[clamp(Math.round(finite(y)),0,imageHeight-1)*imageWidth+clamp(Math.round(finite(x)),0,imageWidth-1)];
   // Flatten the photographed baseline before asking OCR to read a single employee line.
   let bestSlope=0,bestScore=-1;
-  for(let slope=-.32;slope<=.321;slope+=.02){const histogram=new Uint16Array(height);for(let x=left;x<right;x++){const paper=median([gray[Math.round(cy-23)*img.width+x],gray[Math.round(cy+23)*img.width+x],gray[Math.round(cy-18)*img.width+x],gray[Math.round(cy+18)*img.width+x]]);for(let y=0;y<height;y++){const sy=Math.round(cy+slope*(x-cx)+y-height/2);if(sy>=0&&sy<img.height&&gray[sy*img.width+x]<paper-22)histogram[y]++;}}const score=histogram.reduce((n,v)=>n+v*v,0);if(score>bestScore){bestScore=score;bestSlope=slope;}}
-  const scale=5,border=12,outWidth=width*scale+border*2,outHeight=height*scale+border*2,data=new Uint8ClampedArray(outWidth*outHeight*4);data.fill(255);
+  for(let slope=-.32;slope<=.321;slope+=.02){const histogram=new Uint16Array(height);for(let x=left;x<right;x++){const paper=median([at(x,cy-23),at(x,cy+23),at(x,cy-18),at(x,cy+18)]);for(let y=0;y<height;y++){const sy=Math.round(cy+slope*(x-cx)+y-height/2);if(sy>=0&&sy<imageHeight&&gray[sy*imageWidth+x]<paper-22)histogram[y]++;}}const score=histogram.reduce((n,v)=>n+v*v,0);if(score>bestScore){bestScore=score;bestSlope=slope;}}
+  const scale=5,border=12,outWidth=positiveInt(width*scale+border*2),outHeight=positiveInt(height*scale+border*2),data=new Uint8ClampedArray(outWidth*outHeight*4);data.fill(255);
   // Interpolate the original pixels instead of enlarging jagged square blocks.
-  const at=(x,y)=>gray[Math.max(0,Math.min(img.height-1,y))*img.width+Math.max(0,Math.min(img.width-1,x))];
-  for(let xx=0;xx<width*scale;xx++){const sx=left+xx/scale,ix=Math.floor(sx),fx=sx-ix,paper=median([at(ix,Math.round(cy-23)),at(ix,Math.round(cy+23)),at(ix,Math.round(cy-18)),at(ix,Math.round(cy+18))]);for(let yy=0;yy<height*scale;yy++){const sy=cy+bestSlope*(sx-cx)+yy/scale-height/2,iy=Math.floor(sy),fy=sy-iy,v=(at(ix,iy)*(1-fx)+at(ix+1,iy)*fx)*(1-fy)+(at(ix,iy+1)*(1-fx)+at(ix+1,iy+1)*fx)*fy,q=binary?(v<paper-20?0:255):Math.max(0,Math.min(255,255-(paper-v)*contrast)),p=((yy+border)*outWidth+xx+border)*4;data[p]=data[p+1]=data[p+2]=q;}}
+  for(let xx=0;xx<width*scale;xx++){const sx=left+xx/scale,ix=Math.floor(sx),fx=sx-ix,paper=median([at(ix,cy-23),at(ix,cy+23),at(ix,cy-18),at(ix,cy+18)]);for(let yy=0;yy<height*scale;yy++){const sy=cy+bestSlope*(sx-cx)+yy/scale-height/2,iy=Math.floor(sy),fy=sy-iy,v=(at(ix,iy)*(1-fx)+at(ix+1,iy)*fx)*(1-fy)+(at(ix,iy+1)*(1-fx)+at(ix+1,iy+1)*fx)*fy,q=binary?(v<paper-20?0:255):Math.max(0,Math.min(255,255-(paper-v)*contrast)),p=((yy+border)*outWidth+xx+border)*4;data[p]=data[p+1]=data[p+2]=q;}}
 
   return {width:outWidth,height:outHeight,data,slope:bestSlope};
 }
-function canvasWithData(factory,image){const canvas=factory(image.width,image.height),ctx=canvas.getContext('2d'),pixels=ctx.createImageData(image.width,image.height);pixels.data.set(image.data);ctx.putImageData(pixels,0,0);return canvas;}
-function normalizeCanvas(canvas){const ctx=canvas.getContext('2d'),image=ctx.getImageData(0,0,canvas.width,canvas.height),hist=new Uint32Array(256);for(let i=0;i<image.data.length;i+=4)hist[Math.round((image.data[i]+image.data[i+1]+image.data[i+2])/3)]++;const total=canvas.width*canvas.height;let sum=0,low=0,high=255;for(let i=0;i<256;i++){sum+=hist[i];if(sum>total*.015){low=i;break;}}sum=0;for(let i=255;i>=0;i--){sum+=hist[i];if(sum>total*.015){high=i;break;}}for(let i=0;i<image.data.length;i+=4){const v=(image.data[i]+image.data[i+1]+image.data[i+2])/3,q=Math.max(0,Math.min(255,(v-low)*255/(high-low||1)));image.data[i]=image.data[i+1]=image.data[i+2]=q;}ctx.putImageData(image,0,0);}
-function contrastCanvas(canvas){const ctx=canvas.getContext('2d'),image=ctx.getImageData(0,0,canvas.width,canvas.height);for(let i=0;i<image.data.length;i+=4){const v=(image.data[i]+image.data[i+1]+image.data[i+2])/3,q=Math.max(0,Math.min(255,255-(235-v)*2.4));image.data[i]=image.data[i+1]=image.data[i+2]=q;}ctx.putImageData(image,0,0);}
-function stripPatch(img,section,row,x,width,height=18,scale=5){const outWidth=Math.round(width*scale),outHeight=height*scale,data=new Uint8ClampedArray(outWidth*outHeight*4);for(let yy=0;yy<outHeight;yy++)for(let xx=0;xx<outWidth;xx++){const sx=Math.max(0,Math.min(img.width-1,Math.round(x+xx/scale))),sy=Math.max(0,Math.min(img.height-1,Math.round(section.path[sx]+row.offset+yy/scale-height/2))),source=(sy*img.width+sx)*4,p=(yy*outWidth+xx)*4;for(let k=0;k<3;k++)data[p+k]=img.data[source+k];data[p+3]=255;}return {width:outWidth,height:outHeight,data};}
+function canvasWithData(factory,image){const width=positiveInt(image?.width),height=positiveInt(image?.height),canvas=factory(width,height),ctx=canvas.getContext('2d'),pixels=ctx.createImageData(width,height);pixels.data.set((image?.data||[]).subarray?image.data.subarray(0,pixels.data.length):(image?.data||[]).slice(0,pixels.data.length));ctx.putImageData(pixels,0,0);return canvas;}
+function normalizeCanvas(canvas){if(!canvas?.width||!canvas?.height)return;const ctx=canvas.getContext('2d'),image=ctx.getImageData(0,0,canvas.width,canvas.height),hist=new Uint32Array(256);for(let i=0;i<image.data.length;i+=4)hist[Math.round((image.data[i]+image.data[i+1]+image.data[i+2])/3)]++;const total=canvas.width*canvas.height;let sum=0,low=0,high=255;for(let i=0;i<256;i++){sum+=hist[i];if(sum>total*.015){low=i;break;}}sum=0;for(let i=255;i>=0;i--){sum+=hist[i];if(sum>total*.015){high=i;break;}}for(let i=0;i<image.data.length;i+=4){const v=(image.data[i]+image.data[i+1]+image.data[i+2])/3,q=Math.max(0,Math.min(255,(v-low)*255/(high-low||1)));image.data[i]=image.data[i+1]=image.data[i+2]=q;}ctx.putImageData(image,0,0);}
+function contrastCanvas(canvas){if(!canvas?.width||!canvas?.height)return;const ctx=canvas.getContext('2d'),image=ctx.getImageData(0,0,canvas.width,canvas.height);for(let i=0;i<image.data.length;i+=4){const v=(image.data[i]+image.data[i+1]+image.data[i+2])/3,q=Math.max(0,Math.min(255,255-(235-v)*2.4));image.data[i]=image.data[i+1]=image.data[i+2]=q;}ctx.putImageData(image,0,0);}
+function stripPatch(img,section,row,x,width,height=18,scale=5){
+  const imageWidth=positiveInt(img?.width),imageHeight=positiveInt(img?.height);
+  width=clamp(finite(width,1),1,imageWidth);height=clamp(Math.round(finite(height,18)),1,64);scale=clamp(finite(scale,5),1,10);
+  const outWidth=positiveInt(width*scale),outHeight=positiveInt(height*scale),data=new Uint8ClampedArray(outWidth*outHeight*4);
+  for(let yy=0;yy<outHeight;yy++)for(let xx=0;xx<outWidth;xx++){
+    const sx=clamp(Math.round(finite(x)+xx/scale),0,imageWidth-1);
+    const pathY=finite(section?.path?.[sx],finite(row?.offset));
+    const sy=clamp(Math.round(pathY+finite(row?.offset)+yy/scale-height/2),0,imageHeight-1);
+    const source=(sy*imageWidth+sx)*4,p=(yy*outWidth+xx)*4;
+    for(let k=0;k<3;k++)data[p+k]=img?.data?.[source+k]??255;
+    data[p+3]=255;
+  }
+  return {width:outWidth,height:outHeight,data};
+}
 export async function readMotPhoto(photo,worker,{canvasFactory,onProgress=()=>{}}={}){
-  const factory=canvasFactory||((w,h)=>{const c=document.createElement('canvas');c.width=w;c.height=h;return c;}),canvas=photo.canvas,ctx=canvas.getContext('2d',{willReadFrequently:true}),img=ctx.getImageData(0,0,canvas.width,canvas.height),layout=detectLayout(img),allRows=layout.sections.flatMap((section,sectionIndex)=>section.rows.map((row,rowIndex)=>({section,row,sectionIndex,rowIndex}))),warnings=[...layout.warnings];
+  const baseFactory=canvasFactory||((w,h)=>{const c=document.createElement('canvas');c.width=w;c.height=h;return c;});
+  const factory=(w,h)=>baseFactory(positiveInt(w),positiveInt(h));
+  const canvas=photo.canvas,ctx=canvas.getContext('2d',{willReadFrequently:true}),img=ctx.getImageData(0,0,positiveInt(canvas.width),positiveInt(canvas.height)),layout=detectLayout(img),allRows=layout.sections.flatMap((section,sectionIndex)=>section.rows.map((row,rowIndex)=>({section,row,sectionIndex,rowIndex}))),warnings=[...layout.warnings];
+  // Auxiliary OCR passes must never take the whole reading down with them:
+  // a failed crop/pass is skipped, recorded in diagnostics, and the rows,
+  // cells and breaks measured from the photo are still returned.
+  const skippedPasses=[];
+  const optional=async(label,fn,fallback)=>{try{return await fn();}catch{skippedPasses.push(label);if(!warnings.some(w=>w.includes('se ha saltado una comprobación')))warnings.push('Se ha saltado una comprobación auxiliar de la foto; comprueba los nombres pendientes con el MOT.');return fallback;}};
+  const drawCrop=(targetCtx,x,y,width,height,dx,dy,dw,dh)=>{const rect=safeCropRect(img,x,y,width,height);targetCtx.drawImage(canvas,rect.x,rect.y,rect.width,rect.height,finite(dx),finite(dy),positiveInt(dw),positiveInt(dh));return rect;};
   if(!allRows.length)throw new Error('Se ve la escala, pero no se han podido situar las filas. Prueba una foto completa y más recta.');
   photo.layout=layout;photo.raw=img;onProgress('Localizadas las filas y las escalas del MOT',.12);
   for(const section of layout.sections)section.anchors=detectHourAnchors(img,section);
@@ -274,18 +327,18 @@ export async function readMotPhoto(photo,worker,{canvasFactory,onProgress=()=>{}
     if(!section.anchors.length&&donor&&Math.abs(section.left-donor.left)<20&&Math.abs(section.step-donor.step)<donor.step*.12){section.anchors=donor.anchors;section.anchorsBorrowed=true;}
     if(!section.anchors.length)warnings.push('Una escala de horas necesita comprobación.');
   }
-  const x=Math.round(img.width*.055),y=Math.round(img.height*.08),right=Math.min(img.width*.23,median(allRows.map(r=>r.row.circle.x))+img.width*.025),cw=Math.round(right-x),ch=Math.round(img.height*.86),scale=4,hintCanvas=factory(cw*scale,ch*scale);hintCanvas.getContext('2d').drawImage(canvas,x,y,cw,ch,0,0,hintCanvas.width,hintCanvas.height);normalizeCanvas(hintCanvas);
-  await worker.setParameters({tessedit_pageseg_mode:'6',preserve_interword_spaces:'1'});const hints=await worker.recognize(hintCanvas,{}, {text:true,tsv:true}),hintWords=tsvWords(hints.data.tsv,{x,y,scale});
+  const scale=4,hintX=Math.round(img.width*.055),hintY=Math.round(img.height*.08),hintRight=Math.min(img.width*.23,median(allRows.map(r=>r.row.circle.x))+img.width*.025),hintRect=safeCropRect(img,hintX,hintY,Math.round(hintRight-hintX),Math.round(img.height*.86)),hintCanvas=factory(hintRect.width*scale,hintRect.height*scale);
+  drawCrop(hintCanvas.getContext('2d'),hintRect.x,hintRect.y,hintRect.width,hintRect.height,0,0,hintCanvas.width,hintCanvas.height);normalizeCanvas(hintCanvas);
+  const hintWords=await optional('nombres-columna',async()=>{await worker.setParameters({tessedit_pageseg_mode:'6',preserve_interword_spaces:'1'});const hints=await worker.recognize(hintCanvas,{}, {text:true,tsv:true});return tsvWords(hints.data.tsv,{x:hintRect.x,y:hintRect.y,scale});},[]);
   // One contrast-stretched pass over the whole left strip reads the printed
   // headings and names far better than small heading crops did (the crops
   // returned blank for most sections, so nothing was ever excluded). Its
   // name lines also anchor each name to its printed row, which stops a
   // patch centred a few px low from attaching the next person's name (and
   // break) to this row.
-  const stripWidth=Math.min(img.width,Math.round(img.width*.30)),stripScale=3,stripCanvas=factory(stripWidth*stripScale,img.height*stripScale),stripCtx=stripCanvas.getContext('2d');
-  stripCtx.fillStyle='white';stripCtx.fillRect(0,0,stripCanvas.width,stripCanvas.height);stripCtx.drawImage(canvas,0,0,stripWidth,img.height,0,0,stripCanvas.width,stripCanvas.height);contrastCanvas(stripCanvas);
-  await worker.setParameters({tessedit_pageseg_mode:'11',preserve_interword_spaces:'1'});
-  const strip=await worker.recognize(stripCanvas,{}, {text:true,tsv:true}),stripWords=tsvWords(strip.data.tsv,{scale:stripScale,x:0,y:0});
+  const stripRect=safeCropRect(img,0,0,img.width*.30,img.height),stripScale=3,stripCanvas=factory(stripRect.width*stripScale,stripRect.height*stripScale),stripCtx=stripCanvas.getContext('2d');
+  stripCtx.fillStyle='white';stripCtx.fillRect(0,0,stripCanvas.width,stripCanvas.height);drawCrop(stripCtx,stripRect.x,stripRect.y,stripRect.width,stripRect.height,0,0,stripCanvas.width,stripCanvas.height);contrastCanvas(stripCanvas);
+  const stripWords=await optional('franja-izquierda',async()=>{await worker.setParameters({tessedit_pageseg_mode:'11',preserve_interword_spaces:'1'});const strip=await worker.recognize(stripCanvas,{}, {text:true,tsv:true});return tsvWords(strip.data.tsv,{scale:stripScale,x:0,y:0});},[]);
   const hintLines=textLines(hintWords),stripLines=textLines(stripWords),alignment=nameAlignment(layout,hintLines);
   photo.nameAlignment=alignment;
   if(!alignment.reliable)warnings.push('La posición de algunos nombres necesita comprobación: los que no se lean con acuerdo entre recortes quedarán pendientes.');
@@ -302,8 +355,9 @@ export async function readMotPhoto(photo,worker,{canvasFactory,onProgress=()=>{}
   layout.sections.forEach((section,i)=>{section.labelKind=assigned[i].kind;section.labelReliable=assigned[i].reliable;section.labelInferred=assigned[i].inferred;});
   onProgress('Leyendo cada nombre con la fila enderezada',.3);
   const rowHints=allRows.map(({row})=>[...hintLines,...stripLines].filter(l=>plausibleName(l.text)&&Math.abs((l.bbox.y0+l.bbox.y1)/2-(alignment.a*row.circle.y+alignment.b))<12).sort((a,b)=>b.confidence-a.confidence)[0]);
-  const patches=allRows.map((r,i)=>namePatch(img,r.row.circle,alignment,0,false,rowHints[i]?Math.max(img.width*.025,rowHints[i].bbox.x0-12):null)),rowHeight=Math.max(...patches.map(p=>p.height))+30,batchWidth=Math.max(...patches.map(p=>p.width))+24,batch=factory(batchWidth,rowHeight*patches.length),batchCtx=batch.getContext('2d');batchCtx.fillStyle='white';batchCtx.fillRect(0,0,batch.width,batch.height);patches.forEach((p,i)=>batchCtx.drawImage(canvasWithData(factory,p),12,i*rowHeight));
-  const namesRead=await worker.recognize(batch,{}, {text:true,tsv:true}),nameWords=tsvWords(namesRead.data.tsv);const nameLines=textLines(nameWords);
+  const hintLeft=(hint,circle)=>hint&&Number.isFinite(hint.bbox?.x0)&&hint.bbox.x0<=circle.x-8?Math.max(img.width*.025,hint.bbox.x0-12):null;
+  const patches=allRows.map((r,i)=>namePatch(img,r.row.circle,alignment,0,false,hintLeft(rowHints[i],r.row.circle))),rowHeight=Math.max(...patches.map(p=>p.height))+30,batchWidth=Math.max(...patches.map(p=>p.width))+24,batch=factory(batchWidth,rowHeight*patches.length),batchCtx=batch.getContext('2d');batchCtx.fillStyle='white';batchCtx.fillRect(0,0,batch.width,batch.height);patches.forEach((p,i)=>batchCtx.drawImage(canvasWithData(factory,p),12,i*rowHeight));
+  const nameLines=await optional('nombres-filas',async()=>{const namesRead=await worker.recognize(batch,{}, {text:true,tsv:true});return textLines(tsvWords(namesRead.data.tsv));},[]);
   const people=[],diagnostics=[];const amPatches=[],amRows=[];
   for(const [index,{section,row,sectionIndex,rowIndex}]of allRows.entries()){
     const lines=nameLines.filter(l=>{const cy=(l.bbox.y0+l.bbox.y1)/2;return cy>=index*rowHeight&&cy<(index+1)*rowHeight;});let text=lines.map(l=>l.text).join(' '),name=employeeName(text),confidence=lines.length?Math.round(lines.reduce((n,l)=>n+l.confidence,0)/lines.length):0;
@@ -311,8 +365,8 @@ export async function readMotPhoto(photo,worker,{canvasFactory,onProgress=()=>{}
     const sampled=sampleMotRow(img,section,row),candidates=[{name,confidence}],additional=[];let nameUncertain=true;
     if(rowHints[index])candidates.push({name:employeeName(rowHints[index].text),confidence:rowHints[index].confidence});
     if(sampled.states.includes('caja')){
-      await worker.setParameters({tessedit_pageseg_mode:'7'});
-      for(const binary of [false,true]){const patch=binary?namePatch(img,row.circle,alignment,0,true,rowHints[index]?Math.max(img.width*.025,rowHints[index].bbox.x0-12):null):patches[index];const alternative=await worker.recognize(canvasWithData(factory,patch),{}, {text:true,tsv:true}),words=tsvWords(alternative.data.tsv);candidates.push({name:employeeName(alternative.data.text),confidence:words.reduce((n,w)=>n+w.confidence,0)/Math.max(1,words.length)});}
+      await optional('nombres-parametros',()=>worker.setParameters({tessedit_pageseg_mode:'7'}),null);
+      for(const binary of [false,true]){const patch=binary?namePatch(img,row.circle,alignment,0,true,hintLeft(rowHints[index],row.circle)):patches[index];const reading=await optional('nombre-recorte',async()=>{const alternative=await worker.recognize(canvasWithData(factory,patch),{}, {text:true,tsv:true}),words=tsvWords(alternative.data.tsv);return {name:employeeName(alternative.data.text),confidence:words.reduce((n,w)=>n+w.confidence,0)/Math.max(1,words.length)};},null);if(reading)candidates.push(reading);}
       // Read ambiguous rows again using gentler contrast and a tighter crop.
       // Keep crop coordinates tied to this row, never to another employee's OCR.
       if(chooseNameReadings(candidates).uncertain){
@@ -323,8 +377,8 @@ export async function readMotPhoto(photo,worker,{canvasFactory,onProgress=()=>{}
         // first letter, which the hint crop used to cut off.
         for(const [dy,contrast,height] of [[-3,1.7,30],[0,1.7,30],[3,1.5,24],[0,1.15,24]]){
           const patch=namePatch(img,row.circle,alignment,dy,false,left,contrast,height);
-          const alt=await worker.recognize(canvasWithData(factory,patch),{}, {text:true,tsv:true}),words=tsvWords(alt.data.tsv);
-          additional.push({name:employeeName(alt.data.text),confidence:words.reduce((n,w)=>n+w.confidence,0)/Math.max(1,words.length)});
+          const reading=await optional('nombre-recorte-extra',async()=>{const alt=await worker.recognize(canvasWithData(factory,patch),{}, {text:true,tsv:true}),words=tsvWords(alt.data.tsv);return {name:employeeName(alt.data.text),confidence:words.reduce((n,w)=>n+w.confidence,0)/Math.max(1,words.length)};},null);
+          if(reading)additional.push(reading);
         }
       }
       onProgress(`Comprobando nombres (${index+1}/${allRows.length})`,.3+.32*(index+1)/allRows.length);
@@ -339,13 +393,13 @@ export async function readMotPhoto(photo,worker,{canvasFactory,onProgress=()=>{}
     for(let cell=1;cell<37;cell++){const {x:xx,y:yy}=rowPoint(img,section,row,300+(cell+.5)*30),p=pixel(img,xx,yy,Math.round(section.step*.5),6),bg=background(img,xx,yy);if(mean(p)<mean(bg)*.70||Math.max(...p)-Math.min(...p)>30)continue;let dark=0,total=0;for(let dy=-4;dy<=4;dy++)for(let dx=-5;dx<=5;dx++){const at=(Math.round(yy+dy)*img.width+Math.round(xx+dx))*4;if(at<0||at+2>=img.data.length)continue;total++;if((img.data[at]+img.data[at+1]+img.data[at+2])/3<mean(bg)-25)dark++;}const left=pixel(img,timeX(section,300+(cell-.5)*30),section.path[Math.round(timeX(section,300+(cell-.5)*30))]+row.offset),right=pixel(img,timeX(section,300+(cell+1.5)*30),section.path[Math.round(timeX(section,300+(cell+1.5)*30))]+row.offset);if(dark<4||dark>total*.8||!isInk(left,bg)||!isInk(right,bg))continue;amPatches.push(stripPatch(img,section,{...row,offset:yy-section.path[Math.round(xx)]},xx-section.step*.46,section.step*.92));amRows.push({person,cell});}
     people.push(person);diagnostics.push({id,section:sectionIndex,row:rowIndex,cashSlots:person.states.filter(s=>s==='caja').length,uncertainSlots:person.states.filter(s=>s==='duda').length});
   }
-  await worker.setParameters({tessedit_pageseg_mode:'6'});
+  await optional('am-parametros',()=>worker.setParameters({tessedit_pageseg_mode:'6'}),null);
   onProgress('Comprobando las marcas AM de los descansos',.65);
   if(amPatches.length){const rowHeight=120,amBatch=factory(180,rowHeight*amPatches.length),c=amBatch.getContext('2d');c.fillStyle='white';c.fillRect(0,0,amBatch.width,amBatch.height);amPatches.forEach((p,i)=>{const levels=[];for(let k=0;k<p.data.length;k+=4)levels.push((p.data[k]+p.data[k+1]+p.data[k+2])/3);const paper=median(levels);for(let k=0;k<p.data.length;k+=4){const value=(p.data[k]+p.data[k+1]+p.data[k+2])/3<paper-18?0:255;p.data[k]=p.data[k+1]=p.data[k+2]=value;}const columns=[];let ink=0;const top=Math.round(p.height*.2),bottom=Math.round(p.height*.8);for(let xx=4;xx<p.width-4;xx++){let count=0;for(let yy=top;yy<bottom;yy++)if(p.data[(yy*p.width+xx)*4]===0)count++;if(count>=2&&count<(bottom-top)*.85){columns.push(xx);ink+=count;}}const span=columns.length?columns.at(-1)-columns[0]+1:0;// Candidate generation already requires a white cell with ink between
     // coloured neighbours; on the real sheet those candidates are the AM
     // cells, while OCR of the tiny AM print usually fails. Shape confirms,
     // and the schedule only shows breaks next to till slots.
-    if(span>p.width*.48&&span<p.width*.95&&ink/(p.width*(bottom-top))>.05){const {person,cell}=amRows[i],slot=cell-8;if(slot>=0&&slot<slots.length)person.states[slot]='descanso';amRows[i].shapeConfirmed=true;}c.drawImage(canvasWithData(factory,p),25,i*rowHeight+10);});const recognized=await worker.recognize(amBatch,{}, {text:true,tsv:true});for(const word of tsvWords(recognized.data.tsv)){const index=Math.floor((word.bbox.y0+word.bbox.y1)/2/rowHeight);if(!amRows[index])continue;const text=word.text.replace(/[^a-z]/gi,'').toUpperCase();if(amRows[index])amRows[index].ocrText=(amRows[index].ocrText||'')+text+' ';if(!['AM','AN','MM'].includes(text))continue;const {person,cell}=amRows[index],i=cell-(540-300)/30;if(i>=0&&i<slots.length){person.states[i]='descanso';amRows[index].ocrConfirmed=true;}}}
+    if(span>p.width*.48&&span<p.width*.95&&ink/(p.width*(bottom-top))>.05){const {person,cell}=amRows[i],slot=cell-8;if(slot>=0&&slot<slots.length)person.states[slot]='descanso';amRows[i].shapeConfirmed=true;}c.drawImage(canvasWithData(factory,p),25,i*rowHeight+10);});const recognized=await optional('marcas-am',()=>worker.recognize(amBatch,{}, {text:true,tsv:true}),{data:{tsv:''}});for(const word of tsvWords(recognized.data.tsv)){const index=Math.floor((word.bbox.y0+word.bbox.y1)/2/rowHeight);if(!amRows[index])continue;const text=word.text.replace(/[^a-z]/gi,'').toUpperCase();if(amRows[index])amRows[index].ocrText=(amRows[index].ocrText||'')+text+' ';if(!['AM','AN','MM'].includes(text))continue;const {person,cell}=amRows[index],i=cell-(540-300)/30;if(i>=0&&i<slots.length){person.states[i]='descanso';amRows[index].ocrConfirmed=true;}}}
   // Rows from other sections are retained only if the measured cells actually contain cash or unresolved grey.
   // A reliably read untouchable section (Horno/Pescadería/Charcutería) never
   // goes to a till, so its rows are excluded even if a cell looks grey.
@@ -363,8 +417,8 @@ export async function readMotPhoto(photo,worker,{canvasFactory,onProgress=()=>{}
   if(relevant.some(p=>p.isolatedCash))warnings.push('Hay una fila con una sola casilla de caja. Comprueba esa media hora en la foto antes de usar la hoja.');
   if(relevant.some(p=>!p.sectionReliable))warnings.push('No se ha podido confirmar la sección de alguna fila con caja. Comprueba que no sea de Horno, Pescadería, Charcutería, Fruta u Organizador.');
   for(const p of relevant){if(p.nameUncertain)warnings.push(`Comprueba el nombre de una fila de la cara ${photo.id==='front'?'delantera':'trasera'}.`);if(!p.states.includes('descanso'))warnings.push(`No se ha confirmado el descanso de ${p.name}.`);}
-  let date=null;if(photo.id==='front'){const dateCanvas=factory(Math.round(img.width*.40*3),Math.round(img.height*.075*3));dateCanvas.getContext('2d').drawImage(canvas,img.width*.055,img.height*.012,img.width*.40,img.height*.075,0,0,dateCanvas.width,dateCanvas.height);normalizeCanvas(dateCanvas);const dateRead=await worker.recognize(dateCanvas);const match=dateRead.data.text.match(/\b(\d{2})[/.](\d{2})[/.](20\d{2})\b/);if(match){const proposed=`${match[3]}-${match[2]}-${match[1]}`;if(!Number.isNaN(Date.parse(proposed)))date=proposed;}}
-  onProgress('Lectura de filas terminada',1);return {people:relevant,warnings,diagnostics:{readerVersion:READER_VERSION,sections:layout.sections.length,rows:allRows.length,scales:layout.sections.map(s=>s.anchors?.map(a=>({time:a.time,x:a.x}))||[]),alignment:{a:alignment.a,b:alignment.b,score:alignment.score},amCandidates:amRows.length,amDetails:amRows.map(a=>({section:a.person.sourceRow?.sectionIndex,row:a.person.sourceRow?.rowIndex,cell:a.cell,shape:Boolean(a.shapeConfirmed),ocr:Boolean(a.ocrConfirmed),text:a.ocrText||''})),amConfirmed:amRows.filter(a=>a.shapeConfirmed||a.ocrConfirmed).length,detectedCashiers:relevant.length,unnamedCashiers:relevant.filter(p=>p.name.startsWith('Nombre pendiente')).length,layoutWarnings:layout.warnings.length,sectionKinds:layout.sections.map(s=>s.labelKind?(s.labelInferred?s.labelKind+'(posicion)':s.labelKind):'sin-confirmar'),excludedUntouchable:excluded.length,duplicateNames:relevant.filter(p=>p.duplicateName).length,isolatedCash:relevant.filter(p=>p.isolatedCash).length,quality:quality.metrics},date};
+  let date=null;if(photo.id==='front'){date=await optional('fecha',async()=>{const rect=safeCropRect(img,img.width*.055,img.height*.012,img.width*.40,img.height*.075),dateCanvas=factory(rect.width*3,rect.height*3);drawCrop(dateCanvas.getContext('2d'),rect.x,rect.y,rect.width,rect.height,0,0,dateCanvas.width,dateCanvas.height);normalizeCanvas(dateCanvas);const dateRead=await worker.recognize(dateCanvas);const match=dateRead.data.text.match(/\b(\d{2})[/.](\d{2})[/.](20\d{2})\b/);if(match){const proposed=`${match[3]}-${match[2]}-${match[1]}`;if(!Number.isNaN(Date.parse(proposed)))return proposed;}return null;},null);}
+  onProgress('Lectura de filas terminada',1);return {people:relevant,warnings,diagnostics:{readerVersion:READER_VERSION,sections:layout.sections.length,rows:allRows.length,scales:layout.sections.map(s=>s.anchors?.map(a=>({time:a.time,x:a.x}))||[]),alignment:{a:alignment.a,b:alignment.b,score:alignment.score},amCandidates:amRows.length,amDetails:amRows.map(a=>({section:a.person.sourceRow?.sectionIndex,row:a.person.sourceRow?.rowIndex,cell:a.cell,shape:Boolean(a.shapeConfirmed),ocr:Boolean(a.ocrConfirmed),text:a.ocrText||''})),amConfirmed:amRows.filter(a=>a.shapeConfirmed||a.ocrConfirmed).length,detectedCashiers:relevant.length,unnamedCashiers:relevant.filter(p=>p.name.startsWith('Nombre pendiente')).length,layoutWarnings:layout.warnings.length,sectionKinds:layout.sections.map(s=>s.labelKind?(s.labelInferred?s.labelKind+'(posicion)':s.labelKind):'sin-confirmar'),excludedUntouchable:excluded.length,duplicateNames:relevant.filter(p=>p.duplicateName).length,isolatedCash:relevant.filter(p=>p.isolatedCash).length,quality:quality.metrics,skippedPasses},date};
 }
 export function detectHourAnchors(img,section){
   const hits=[];for(let x=section.left;x<=section.right;x++){const y0=section.path[x],bg=Math.max(mean(pixel(img,x,y0-25,2,1)),mean(pixel(img,x,y0+10,2,1)));let count=0;for(let dy=-19;dy<=-3;dy++){const y=Math.round(y0+dy),i=(y*img.width+x)*4,r=img.data[i],g=img.data[i+1],b=img.data[i+2];if((r+g+b)/3<bg-24&&Math.max(r,g,b)-Math.min(r,g,b)<35)count++;}hits.push(count>=1);}

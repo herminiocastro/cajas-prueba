@@ -77,3 +77,50 @@ test('name alignment is reliable when several name lines match row circles',()=>
  const unmatched=nameAlignment(layout,[line(1000),line(1100)]);
  assert.equal(unmatched.reliable,false);
 });
+
+import {namePatch,safeCropRect,readerCanvasSize,readMotPhoto} from '../site/mot-reader.js';
+test('a name hint starting beyond the hours circle cannot crash the patch',()=>{
+  // Gallery photos with dark margins can shift the sheet so an OCR hint
+  // line starts to the right of its row circle. Subtracting those x
+  // coordinates used to build a typed array of negative length and kill
+  // the whole reading on iOS ("length cannot be negative").
+  const img={width:1206,height:1608,data:new Uint8ClampedArray(1206*1608*4).fill(255)};
+  for(const leftHint of [330,253,1206,99999,-50,NaN]){
+    const patch=namePatch(img,{x:253,y:300},{a:1,b:0},0,false,leftHint);
+    assert.ok(patch.width>=1&&patch.height>=1);
+    assert.equal(patch.data.length,patch.width*patch.height*4);
+  }
+  // Circle outside the image, degenerate heights and tiny images too.
+  for(const [image,circle,height] of [
+    [{width:10,height:10,data:new Uint8ClampedArray(400).fill(255)},{x:-5,y:-5},24],
+    [{width:10,height:10,data:new Uint8ClampedArray(400).fill(255)},{x:9999,y:9999},-3],
+    [{width:1,height:1,data:new Uint8ClampedArray(4).fill(255)},{x:0,y:0},0],
+    [img,{x:NaN,y:NaN},NaN]
+  ]){
+    const patch=namePatch(image,circle,{a:NaN,b:NaN},0,false,null,2.2,height);
+    assert.ok(patch.width>=1&&patch.height>=1);
+    assert.equal(patch.data.length,patch.width*patch.height*4);
+  }
+});
+test('crop rectangles and canvas sizes stay positive at extreme proportions',()=>{
+  assert.deepEqual(safeCropRect({width:1206,height:1608},330,10,-80,-5),{x:330,y:10,width:1,height:1});
+  assert.deepEqual(safeCropRect({width:1206,height:1608},-10,-10,99999,99999),{x:0,y:0,width:1206,height:1608});
+  assert.deepEqual(safeCropRect({width:0,height:0},0,0,0,0),{x:0,y:0,width:1,height:1});
+  for(const [w,h] of [[3024,4032],[4032,3024],[4032,600],[600,4032],[100,100000],[100000,100],[0,0],[-5,10],[NaN,NaN],[1,1]]){
+    const size=readerCanvasSize(w,h);
+    assert.ok(size.width>=1&&size.height>=1&&size.width<=1206&&size.height<=2600,`${w}x${h} -> ${size.width}x${size.height}`);
+  }
+  assert.throws(()=>detectLayout({width:-5,height:100,data:new Uint8ClampedArray(0)}),/No se ha podido leer la imagen/);
+  assert.throws(()=>detectLayout({width:100,height:100,data:new Uint8ClampedArray(10)}),/No se ha podido leer la imagen/);
+});
+test('a failing auxiliary OCR pass is skipped instead of crashing the reading',async()=>{
+  const img=fixture();
+  const context=()=>({drawImage(){},fillRect(){},getImageData:(x,y,w,h)=>({data:new Uint8ClampedArray(Math.max(1,w)*Math.max(1,h)*4)}),createImageData:(w,h)=>({data:new Uint8ClampedArray(w*h*4)}),putImageData(){}});
+  const canvas={width:img.width,height:img.height,getContext:()=>({getImageData:()=>img})};
+  const factory=(w,h)=>({width:w,height:h,getContext:context});
+  const worker={setParameters:async()=>{},recognize:async()=>{throw new Error('length cannot be negative');}};
+  const reading=await readMotPhoto({id:'front',canvas},worker,{canvasFactory:factory});
+  assert.ok(reading.people.length>=1);
+  assert.ok(reading.diagnostics.skippedPasses.length>=3);
+  assert.ok(reading.warnings.some(w=>w.includes('Se ha saltado una comprobación')));
+});

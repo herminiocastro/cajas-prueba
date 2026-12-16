@@ -1,6 +1,6 @@
 import {buildPDF} from './pdf.js';
 import {rememberName,confirmedName} from './name-memory.js';
-import {readMotPhoto,timeX,namePatch,READER_VERSION,nearDuplicateMot,assessPhotoQuality,readerCanvasSize} from './mot-reader.js';
+import {readMotPhoto,timeX,namePatch,READER_VERSION,nearDuplicateMot,assessPhotoQuality,readerCanvasSize,safeCropRect} from './mot-reader.js';
 import {OPEN,CLOSE,STEP,slots,clock,STATES,LABELS,extractRows,gridAt,classify,sampleCell,totalMinutes,buildSchedule,validateProject,DEFAULT_BOXES,upgradeProject,halfHourBlocks,SHIFT_PRESETS,shiftRange,rankPeople,personRanges,minute,duplicateNameGroups,renumberPendingNames} from './engine.js';
 const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let photos={},selected=null,worker=null,calClicks=null,busy=false,result=null;
@@ -80,11 +80,11 @@ function tsvLines(tsv,transform={scale:1,x:0,y:0},individual=false){
   }return [...lines.values()];
 }
 function textCrop(photo){
-  const x=Math.round(photo.canvas.width*.055),y=Math.round(photo.canvas.height*.085),w=Math.round(photo.canvas.width*.15),h=Math.round(photo.canvas.height*.85),scale=4;
-  const c=document.createElement('canvas');c.width=w*scale;c.height=h*scale;const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(photo.canvas,x,y,w,h,0,0,c.width,c.height);
+  const rect=safeCropRect(photo.canvas,photo.canvas.width*.055,photo.canvas.height*.085,photo.canvas.width*.15,photo.canvas.height*.85),scale=4;
+  const c=document.createElement('canvas');c.width=Math.max(1,rect.width*scale);c.height=Math.max(1,rect.height*scale);const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(photo.canvas,rect.x,rect.y,rect.width,rect.height,0,0,c.width,c.height);
   const im=ctx.getImageData(0,0,c.width,c.height),hist=new Uint32Array(256);for(let i=0;i<im.data.length;i+=4){const v=Math.round((im.data[i]+im.data[i+1]+im.data[i+2])/3);hist[v]++;}
   const total=c.width*c.height;let sum=0,lo=0,hi=255;for(let i=0;i<256;i++){sum+=hist[i];if(sum>=total*.015){lo=i;break;}}sum=0;for(let i=255;i>=0;i--){sum+=hist[i];if(sum>=total*.015){hi=i;break;}}
-  for(let i=0;i<im.data.length;i+=4){const v=(im.data[i]+im.data[i+1]+im.data[i+2])/3,q=Math.max(0,Math.min(255,(v-lo)*255/(hi-lo||1)));im.data[i]=im.data[i+1]=im.data[i+2]=q;}ctx.putImageData(im,0,0);return {canvas:c,transform:{scale,x,y}};
+  for(let i=0;i<im.data.length;i+=4){const v=(im.data[i]+im.data[i+1]+im.data[i+2])/3,q=Math.max(0,Math.min(255,(v-lo)*255/(hi-lo||1)));im.data[i]=im.data[i+1]=im.data[i+2]=q;}ctx.putImageData(im,0,0);return {canvas:c,transform:{scale,x:rect.x,y:rect.y}};
 }
 async function getWorker(){if(worker)return worker;if(!window.Tesseract)throw new Error('No se ha cargado el lector local. Recarga la página.');const root=new URL('vendor/',location.href).href;worker=await Tesseract.createWorker('spa',1,{workerPath:root+'worker.min.js',corePath:root,langPath:root,gzip:false,logger:m=>{if(m.status==='loading language traineddata')progress('Cargando lector local por primera vez…',5);}});return worker;}
 async function analyze(){if(busy||!photos.front||!photos.back)return;
@@ -160,11 +160,11 @@ function renderEditor(){const p=current();$('emptyEditor').hidden=!!p;$('personE
   const photo=photos[p.source];$('sourceWrap').hidden=!photo||Boolean(p.sourceRow&&!photo.layout);if(!$('sourceWrap').hidden)drawSource(p,photo);
 }
 function drawSource(p,photo){
-  if(p.sourceRow&&photo.layout){const section=photo.layout.sections[p.sourceRow.sectionIndex],row=section?.rows[p.sourceRow.rowIndex];if(!row)return;const canvas=$('sourceCrop'),ctx=canvas.getContext('2d');canvas.width=photo.canvas.width;canvas.height=68;ctx.fillStyle='white';ctx.fillRect(0,0,canvas.width,canvas.height);for(let x=section.left;x<section.right;x++)ctx.drawImage(photo.canvas,x,section.path[x]+row.offset-12,1,24,x,28,1,30);ctx.font='11px sans-serif';ctx.fillStyle='#31533c';for(let t=540;t<=1260;t+=60)ctx.fillText(clock(t),timeX(section,t),17);const patch=namePatch(photo.raw,row.circle,photo.nameAlignment);
+  if(p.sourceRow&&photo.layout){const section=photo.layout.sections[p.sourceRow.sectionIndex],row=section?.rows[p.sourceRow.rowIndex];if(!row)return;const canvas=$('sourceCrop'),ctx=canvas.getContext('2d');canvas.width=Math.max(1,photo.canvas.width);canvas.height=68;ctx.fillStyle='white';ctx.fillRect(0,0,canvas.width,canvas.height);for(let x=Math.max(0,Math.floor(section.left));x<Math.min(canvas.width,Math.ceil(section.right));x++){const rect=safeCropRect(photo.canvas,x,(section.path[x]||0)+row.offset-12,1,24);ctx.drawImage(photo.canvas,rect.x,rect.y,rect.width,rect.height,x,28,1,30);}ctx.font='11px sans-serif';ctx.fillStyle='#31533c';for(let t=540;t<=1260;t+=60)ctx.fillText(clock(t),timeX(section,t),17);const patch=namePatch(photo.raw,row.circle,photo.nameAlignment);
   const printed=document.createElement('canvas');printed.width=patch.width;printed.height=patch.height;
   printed.getContext('2d').putImageData(new ImageData(patch.data,patch.width,patch.height),0,0);
   ctx.drawImage(printed,5,28,Math.max(1,section.left-10),30);return;}
-const c=$('sourceCrop'),ctx=c.getContext('2d'),h=Math.max(55,photo.canvas.height*.038),y=Math.max(0,p.sourceY-h/2);c.width=photo.canvas.width;c.height=h+28;ctx.fillStyle='#edf2e7';ctx.fillRect(0,0,c.width,c.height);ctx.drawImage(photo.canvas,0,y,c.width,h,0,28,c.width,h);ctx.font=`${Math.max(10,photo.canvas.width*.01)}px sans-serif`;ctx.fillStyle='#31533c';const grid=p.grid||gridAt(photo,p.sourceY);for(let t=540;t<=1260;t+=60){const x=grid.x5+(t-300)/30*grid.step;ctx.fillText(clock(t),x,18);ctx.fillStyle='#a34f39';ctx.fillRect(x,25,1,h);ctx.fillStyle='#31533c';}}
+const c=$('sourceCrop'),ctx=c.getContext('2d'),h=Math.max(55,photo.canvas.height*.038),rect=safeCropRect(photo.canvas,0,(p.sourceY||0)-h/2,photo.canvas.width,h);c.width=Math.max(1,photo.canvas.width);c.height=Math.round(h)+28;ctx.fillStyle='#edf2e7';ctx.fillRect(0,0,c.width,c.height);ctx.drawImage(photo.canvas,rect.x,rect.y,rect.width,rect.height,0,28,c.width,h);ctx.font=`${Math.max(10,photo.canvas.width*.01)}px sans-serif`;ctx.fillStyle='#31533c';const grid=p.grid||gridAt(photo,p.sourceY);for(let t=540;t<=1260;t+=60){const x=grid.x5+(t-300)/30*grid.step;ctx.fillText(clock(t),x,18);ctx.fillStyle='#a34f39';ctx.fillRect(x,25,1,h);ctx.fillStyle='#31533c';}}
 $('personName').onchange=()=>{const p=current();if(!p)return;const name=$('personName').value.trim();if(!name)return;p.ocrName??=p.name;nameMemory=rememberName(nameMemory,p.ocrName,name);try{localStorage.setItem('cajas-prueba-nombres-v1',JSON.stringify(nameMemory));}catch{toast('No se ha podido recordar el nombre en este dispositivo.');}p.name=name;p.nameUncertain=false;p.reviewed=false;p.reviewedRanges=[];persist();renderPeople();};
 $('useSuggestion').onclick=()=>{const p=current();if(!p||!p.ocrName)return;p.name=p.ocrName;p.nameUncertain=false;p.reviewed=false;p.reviewedRanges=[];persist();renderPeople();toast('Nombre confirmado. Se recordará en este dispositivo.');};
 $('personBox').onchange=()=>{const p=current(),v=$('personBox').value;if(v&&(!Number.isInteger(Number(v))||Number(v)<1||Number(v)>99)){toast('Usa un número de caja entre 1 y 99.');return;}p.box=v?Number(v):'';persist();};
